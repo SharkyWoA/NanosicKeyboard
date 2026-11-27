@@ -118,8 +118,10 @@ static const HID_DESCRIPTOR g_NanosicHidDesc = {
 };
 
 typedef struct _NANOSIC_EXT {
+    volatile void *gcc_va;
     volatile void *tlmm_va;
     volatile void *i2c_va;
+    BOOLEAN        clocks_ok;
     PKINTERRUPT    irq_obj;
     KDPC           irq_dpc;
     PIO_WORKITEM   work_item;
@@ -302,10 +304,32 @@ static NTSTATUS NanosicPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
 
     if (sl->MinorFunction == IRP_MN_START_DEVICE) {
+        static const uint32_t kQup2Halts[5] = {
+            SM8550_GCC_QUP2_M_AHB_CBCR,  SM8550_GCC_QUP2_S_AHB_CBCR,
+            SM8550_GCC_QUP2_CORE_CBCR,   SM8550_GCC_QUP2_CORE2X_CBCR,
+            SM8550_GCC_QUP2_S1_CBCR
+        };
+        const uint32_t kQup2Vote = SM8550_GCC_QUP2_M_AHB_BIT | SM8550_GCC_QUP2_S_AHB_BIT |
+                                   SM8550_GCC_QUP2_CORE_BIT | SM8550_GCC_QUP2_CORE_2X_BIT |
+                                   SM8550_GCC_QUP2_S1_BIT;
+        PHYSICAL_ADDRESS gcc_pa;  gcc_pa.QuadPart  = (LONGLONG)SM8550_PA_GCC;
         PHYSICAL_ADDRESS tlmm_pa; tlmm_pa.QuadPart = (LONGLONG)SM8550_PA_TLMM;
-        PHYSICAL_ADDRESS i2c_pa;  i2c_pa.QuadPart  = (LONGLONG)(SM8550_PA_QUP2_BASE + 1U * SM8550_QUP_SE_STRIDE);
-        ext->tlmm_va = MmMapIoSpace(tlmm_pa, SM8550_SZ_TLMM, MmNonCached);
-        ext->i2c_va  = MmMapIoSpace(i2c_pa, SM8550_QUP_SE_STRIDE, MmNonCached);
+        PHYSICAL_ADDRESS i2c_pa;  i2c_pa.QuadPart  = (LONGLONG)SM8550_PA_QUP2_SE1_I2C;
+        ext->gcc_va    = MmMapIoSpace(gcc_pa, 0x60000U, MmNonCached);
+        ext->tlmm_va   = MmMapIoSpace(tlmm_pa, SM8550_SZ_TLMM, MmNonCached);
+        ext->clocks_ok = geni_vote_clocks(ext->gcc_va, SM8550_GCC_VOTE_2, kQup2Vote, kQup2Halts, 5);
+        if (ext->clocks_ok) {
+            ext->i2c_va = MmMapIoSpace(i2c_pa, SM8550_QUP_SE_STRIDE, MmNonCached);
+            if (ext->i2c_va) {
+                uint32_t proto = (mmio_read32(ext->i2c_va, GENI_FW_REVISION) >> 8) & 0xFFU;
+                if (proto == GENI_PROTO_I2C) {
+                    geni_setup_fifo_packing(ext->i2c_va);
+                } else {
+                    MmUnmapIoSpace((PVOID)ext->i2c_va, SM8550_QUP_SE_STRIDE);
+                    ext->i2c_va = NULL;
+                }
+            }
+        }
         if (ext->tlmm_va) {
             sm8550_gpio_write(ext->tlmm_va, SHENG_GPIO_KBD_RESET, TRUE);
             sm8550_gpio_write(ext->tlmm_va, SHENG_GPIO_KBD_SLEEP, TRUE);
@@ -313,14 +337,16 @@ static NTSTATUS NanosicPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
         KeInitializeDpc(&ext->irq_dpc, NanosicIrqDpc, Dev);
         ext->work_item = IoAllocateWorkItem(Dev);
 
-        IO_CONNECT_INTERRUPT_PARAMETERS p;
-        for (size_t i = 0; i < sizeof(p); i++) ((uint8_t *)&p)[i] = 0;
-        p.Version = CONNECT_LINE_BASED;
-        p.LineBased.PhysicalDeviceObject = h->PhysicalDeviceObject;
-        p.LineBased.InterruptObject = &ext->irq_obj;
-        p.LineBased.ServiceRoutine = NanosicIsr;
-        p.LineBased.ServiceContext = Dev;
-        IoConnectInterruptEx(&p);
+        if (ext->i2c_va) {
+            IO_CONNECT_INTERRUPT_PARAMETERS p;
+            for (size_t i = 0; i < sizeof(p); i++) ((uint8_t *)&p)[i] = 0;
+            p.Version = CONNECT_LINE_BASED;
+            p.LineBased.PhysicalDeviceObject = h->PhysicalDeviceObject;
+            p.LineBased.InterruptObject = &ext->irq_obj;
+            p.LineBased.ServiceRoutine = NanosicIsr;
+            p.LineBased.ServiceContext = Dev;
+            IoConnectInterruptEx(&p);
+        }
     } else if (sl->MinorFunction == IRP_MN_REMOVE_DEVICE) {
         if (ext->irq_obj) {
             IO_DISCONNECT_INTERRUPT_PARAMETERS d = { CONNECT_LINE_BASED, { ext->irq_obj } };
@@ -330,6 +356,7 @@ static NTSTATUS NanosicPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
         if (ext->work_item) { IoFreeWorkItem(ext->work_item); ext->work_item = NULL; }
         if (ext->tlmm_va) { MmUnmapIoSpace((PVOID)ext->tlmm_va, SM8550_SZ_TLMM); ext->tlmm_va = NULL; }
         if (ext->i2c_va)  { MmUnmapIoSpace((PVOID)ext->i2c_va, SM8550_QUP_SE_STRIDE); ext->i2c_va = NULL; }
+        if (ext->gcc_va)  { MmUnmapIoSpace((PVOID)ext->gcc_va, 0x60000U); ext->gcc_va = NULL; }
     }
 
     IoSkipCurrentIrpStackLocation(Irp);
