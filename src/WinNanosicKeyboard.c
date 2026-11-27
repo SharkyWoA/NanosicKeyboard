@@ -1,7 +1,17 @@
 /*
- * WinNanosicKeyboard.c - Interrupt-driven Nanosic WN8030 Magnetic POGO
- * Keyboard, Precision Touchpad & Backlight HIDClass Minidriver for sheng.
- * ZERO POLLING: driven strictly by IoConnectInterruptEx (GPIO 62 / I2C9).
+ * WinNanosicKeyboard.c - Mainline-grade Interrupt-Driven Nanosic WN8030
+ * Magnetic POGO Keyboard, Consumer Keys, Precision Touchpad & Backlight
+ * HIDClass Minidriver for Xiaomi Pad 6S Pro (sheng, Windows 11 ARM64).
+ *
+ * Protocol verified directly against ianchb/sm8550-mainline (sheng-7.3.6)
+ * drivers/hid/hid-nanosic-wn8030.c:
+ *   - I2C9 @ 0x4C, 68-byte bulk read at reg 0x4C, 66-byte bulk write at reg 0x5C
+ *   - Packet header: buf[0] == 0x57, buf[2] != 0x00, Report ID = buf[3]
+ *     - 0x05: Keyboard (9 bytes) + Caps Lock LED output report
+ *     - 0x06: Consumer Control (3 bytes)
+ *     - 0x19: Precision Touchpad (21 bytes, 3 simultaneous contacts, 3047x2031)
+ *     - 0x22/Vendor: Keyboard attach/detach (0x38 0x80 0xA2), hinge accel
+ *   - ZERO POLLING: driven strictly by IoConnectInterruptEx (GPIO 62 IRQ).
  */
 #include "win_hid_irq.h"
 #include "sm8550_mmio.h"
@@ -9,28 +19,96 @@
 #include "sm8550_geni.h"
 
 #define NANOSIC_VENDOR_ID       0x15D9U
-#define NANOSIC_PRODUCT_ID      0x8030U
+#define NANOSIC_PRODUCT_ID      0x00A3U
+#define NANOSIC_I2C_READ_REG    0x4CU
+#define NANOSIC_I2C_WRITE_REG   0x5CU
+#define NANOSIC_I2C_READ_LEN    68U
+#define NANOSIC_I2C_WRITE_LEN   66U
 #define NANOSIC_MAGIC_0         0x57U
-#define NANOSIC_TYPE_KEYBOARD   0x05U
-#define NANOSIC_TYPE_TOUCHPAD   0x19U
-#define REPORT_ID_KEYBOARD      0x01U
 
+#define REPORT_ID_KEYBOARD      0x05U
+#define REPORT_ID_CONSUMER      0x06U
+#define REPORT_ID_TOUCHPAD      0x19U
+#define REPORT_ID_VENDOR_PKT    0x22U
+
+/* Combined HID Report Descriptor: Keyboard (0x05) + Consumer (0x06) + Precision Touchpad (0x19) */
 static const uint8_t g_NanosicReportDesc[] = {
-    0x05, 0x01,             /* Usage Page (Generic Desktop) */
-    0x09, 0x06,             /* Usage (Keyboard) */
-    0xA1, 0x01,             /* Collection (Application) */
-    0x85, REPORT_ID_KEYBOARD,
-    0x05, 0x07,             /*   Usage Page (Key Codes) */
+    /* ---- Collection 1: Keyboard (Report ID 0x05) ---- */
+    0x05, 0x01,        /* Usage Page (Generic Desktop Ctrls) */
+    0x09, 0x06,        /* Usage (Keyboard) */
+    0xA1, 0x01,        /* Collection (Application) */
+    0x85, 0x05,        /*   Report ID (5) */
+    0x05, 0x07,        /*   Usage Page (Kbrd/Keypad) */
     0x19, 0xE0, 0x29, 0xE7,
     0x15, 0x00, 0x25, 0x01,
     0x75, 0x01, 0x95, 0x08,
-    0x81, 0x02,             /*   Modifier byte */
-    0x95, 0x01, 0x75, 0x08,
-    0x81, 0x01,             /*   Reserved byte */
+    0x81, 0x02,        /*   Input (Modifiers) */
+    0x81, 0x03,        /*   Input (Reserved) */
+    0x95, 0x05, 0x05, 0x08,
+    0x19, 0x01, 0x29, 0x05,
+    0x91, 0x02,        /*   Output (LEDs: Num/Caps/Scroll/Compose/Kana) */
+    0x95, 0x01, 0x75, 0x03,
+    0x91, 0x01,        /*   Output (Padding) */
     0x95, 0x06, 0x75, 0x08,
-    0x15, 0x00, 0x25, 0xFF,
-    0x05, 0x07, 0x19, 0x00, 0x29, 0xFF,
-    0x81, 0x00,             /*   6-key rollover array */
+    0x15, 0x00, 0x26, 0xA4, 0x00,
+    0x05, 0x07, 0x19, 0x00, 0x2A, 0xA4, 0x00,
+    0x81, 0x00,        /*   Input (6-key array) */
+    0xC0,
+
+    /* ---- Collection 2: Consumer Control (Report ID 0x06) ---- */
+    0x05, 0x0C,        /* Usage Page (Consumer) */
+    0x09, 0x01,        /* Usage (Consumer Control) */
+    0xA1, 0x01,        /* Collection (Application) */
+    0x85, 0x06,        /*   Report ID (6) */
+    0x19, 0x00, 0x2A, 0xFF, 0x02,
+    0x15, 0x00, 0x26, 0xFF, 0x02,
+    0x75, 0x10, 0x95, 0x01,
+    0x81, 0x00,        /*   Input (16-bit Consumer usage) */
+    0xC0,
+
+    /* ---- Collection 3: Windows Precision Touchpad (Report ID 0x19) ---- */
+    0x05, 0x0D,        /* Usage Page (Digitizer) */
+    0x09, 0x05,        /* Usage (Touch Pad) */
+    0xA1, 0x01,        /* Collection (Application) */
+    0x85, 0x19,        /*   Report ID (25) */
+    0x15, 0x00, 0x25, 0x01, 0x35, 0x00, 0x45, 0x01,
+    0x75, 0x01, 0x95, 0x02,
+    0x05, 0x09, 0x09, 0x01, 0x09, 0x02,
+    0x81, 0x02,        /*   Buttons 1..2 */
+    0x95, 0x06, 0x81, 0x01,
+    /* Finger 1 */
+    0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02,
+    0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+    0x09, 0x32, 0x81, 0x02, 0x09, 0x47, 0x81, 0x02,
+    0x95, 0x05, 0x81, 0x03,
+    0x75, 0x08, 0x09, 0x51, 0x95, 0x01, 0x81, 0x02,
+    0x05, 0x01, 0x15, 0x00, 0x26, 0xE7, 0x0B, 0x75, 0x10,
+    0x55, 0x0D, 0x65, 0x13, 0x09, 0x30, 0x35, 0x00, 0x46, 0x61, 0x0E, 0x81, 0x02,
+    0x09, 0x31, 0x26, 0xEF, 0x07, 0x46, 0x89, 0x08, 0x81, 0x02,
+    0xC0,
+    /* Finger 2 */
+    0xA1, 0x02,
+    0x05, 0x0D, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+    0x09, 0x32, 0x81, 0x02, 0x09, 0x47, 0x81, 0x02,
+    0x95, 0x05, 0x81, 0x03,
+    0x75, 0x08, 0x09, 0x51, 0x95, 0x01, 0x81, 0x02,
+    0x05, 0x01, 0x15, 0x00, 0x26, 0xE7, 0x0B, 0x75, 0x10,
+    0x55, 0x0D, 0x65, 0x13, 0x09, 0x30, 0x35, 0x00, 0x46, 0x61, 0x0E, 0x81, 0x02,
+    0x09, 0x31, 0x26, 0xEF, 0x07, 0x46, 0x89, 0x08, 0x81, 0x02,
+    0xC0,
+    /* Finger 3 */
+    0xA1, 0x02,
+    0x05, 0x0D, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+    0x09, 0x32, 0x81, 0x02, 0x09, 0x47, 0x81, 0x02,
+    0x95, 0x05, 0x81, 0x03,
+    0x75, 0x08, 0x09, 0x51, 0x95, 0x01, 0x81, 0x02,
+    0x05, 0x01, 0x15, 0x00, 0x26, 0xE7, 0x0B, 0x75, 0x10,
+    0x55, 0x0D, 0x65, 0x13, 0x09, 0x30, 0x35, 0x00, 0x46, 0x61, 0x0E, 0x81, 0x02,
+    0x09, 0x31, 0x26, 0xEF, 0x07, 0x46, 0x89, 0x08, 0x81, 0x02,
+    0xC0,
+    /* Contact Count + Max Contacts Feature (0x55) */
+    0x05, 0x0D, 0x09, 0x54, 0x95, 0x01, 0x75, 0x08, 0x15, 0x00, 0x25, 0x08, 0x81, 0x02,
+    0x09, 0x55, 0xB1, 0x02,
     0xC0
 };
 
@@ -48,24 +126,72 @@ typedef struct _NANOSIC_EXT {
     KSPIN_LOCK     queue_lock;
     PIRP           pending_read_irp;
     volatile LONG  work_queued;
+    BOOLEAN        keyboard_attached;
     uint8_t        backlight_level;
+    BOOLEAN        capslock_on;
 } NANOSIC_EXT;
 
 static NANOSIC_EXT *get_ext(PDEVICE_OBJECT Dev) {
     return (NANOSIC_EXT *)((HID_DEVICE_EXTENSION *)Dev->DeviceExtension)->MiniDeviceExtension;
 }
 
-static void nanosic_set_backlight(NANOSIC_EXT *ext, uint8_t level) {
-    if (!ext->i2c_va) return;
-    uint8_t cmd[16];
-    for (int i = 0; i < 16; i++) cmd[i] = 0;
-    cmd[0] = 0x32; cmd[2] = 0x4E; cmd[3] = 0x31;
-    cmd[4] = 0x80; cmd[5] = 0x38; cmd[6] = 0x23; cmd[7] = 0x01; cmd[8] = level;
+static uint8_t nanosic_checksum8(const uint8_t *data, size_t len) {
     uint8_t sum = 0;
-    for (int i = 2; i <= 8; i++) sum = (uint8_t)(sum + cmd[i]);
-    cmd[9] = sum;
-    geni_i2c_write(ext->i2c_va, SHENG_I2C_NANOSIC_ADDR, cmd, 16);
-    ext->backlight_level = level;
+    for (size_t i = 0; i < len; i++) sum = (uint8_t)(sum + data[i]);
+    return sum;
+}
+
+static void nanosic_write_cmd(NANOSIC_EXT *ext, uint8_t cmd_id, uint8_t value) {
+    if (!ext->i2c_va) return;
+    uint8_t frame[1 + NANOSIC_I2C_WRITE_LEN];
+    for (size_t i = 0; i < sizeof(frame); i++) frame[i] = 0;
+    frame[0] = NANOSIC_I2C_WRITE_REG; /* reg 0x5C */
+    frame[1] = 0x32;
+    frame[2] = 0x00;
+    frame[3] = 0x4E;
+    frame[4] = 0x31;
+    frame[5] = 0x80;
+    frame[6] = 0x38;
+    frame[7] = cmd_id;
+    frame[8] = 0x01;
+    frame[9] = value;
+    frame[10] = nanosic_checksum8(&frame[3], 7);
+    geni_i2c_write(ext->i2c_va, SHENG_I2C_NANOSIC_ADDR, frame, sizeof(frame));
+}
+
+static void nanosic_set_indicator_led(NANOSIC_EXT *ext, uint8_t state) {
+    nanosic_write_cmd(ext, 0x2EU, state);
+}
+
+static void nanosic_set_backlight(NANOSIC_EXT *ext, uint8_t brightness) {
+    if (brightness > 100U) brightness = 100U;
+    ext->backlight_level = brightness;
+    nanosic_write_cmd(ext, 0x23U, brightness);
+}
+
+static void nanosic_set_touchpad(NANOSIC_EXT *ext, BOOLEAN enable) {
+    nanosic_write_cmd(ext, 0x21U, enable ? 1U : 0U);
+}
+
+static void nanosic_complete_hid_report(NANOSIC_EXT *ext, const uint8_t *src, size_t len) {
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->queue_lock);
+    PIRP irp = ext->pending_read_irp;
+    ext->pending_read_irp = NULL;
+    KeReleaseSpinLock(&ext->queue_lock, irql);
+
+    if (!irp) return;
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(irp);
+    ULONG out_len = sl->Parameters.DeviceIoControl.OutputBufferLength;
+    if (irp->UserBuffer && out_len >= len) {
+        uint8_t *dst = (uint8_t *)irp->UserBuffer;
+        for (size_t i = 0; i < len; i++) dst[i] = src[i];
+        irp->IoStatus.Status = STATUS_SUCCESS;
+        irp->IoStatus.Information = len;
+    } else {
+        irp->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
+        irp->IoStatus.Information = 0;
+    }
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
 }
 
 static VOID NanosicIrqWork(PDEVICE_OBJECT Dev, PVOID Context) {
@@ -74,27 +200,30 @@ static VOID NanosicIrqWork(PDEVICE_OBJECT Dev, PVOID Context) {
     __atomic_store_n(&ext->work_queued, 0, __ATOMIC_RELEASE);
     if (!ext->i2c_va) return;
 
-    uint8_t pkt[32];
-    if (!NT_SUCCESS(geni_i2c_read(ext->i2c_va, SHENG_I2C_NANOSIC_ADDR, pkt, 32))) return;
-    if (pkt[0] != NANOSIC_MAGIC_0) return;
+    uint8_t reg = NANOSIC_I2C_READ_REG;
+    if (!NT_SUCCESS(geni_i2c_write(ext->i2c_va, SHENG_I2C_NANOSIC_ADDR, &reg, 1))) return;
 
-    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->queue_lock);
-    PIRP irp = ext->pending_read_irp;
-    ext->pending_read_irp = NULL;
-    KeReleaseSpinLock(&ext->queue_lock, irql);
+    uint8_t buf[NANOSIC_I2C_READ_LEN];
+    if (!NT_SUCCESS(geni_i2c_read(ext->i2c_va, SHENG_I2C_NANOSIC_ADDR, buf, sizeof(buf)))) return;
+    if (buf[0] != NANOSIC_MAGIC_0 || buf[2] == 0x00U) return;
 
-    if (irp && irp->UserBuffer && pkt[2] == NANOSIC_TYPE_KEYBOARD) {
-        uint8_t *dst = (uint8_t *)irp->UserBuffer;
-        dst[0] = REPORT_ID_KEYBOARD;
-        for (int i = 0; i < 8; i++) dst[1 + i] = pkt[4 + i];
-        irp->IoStatus.Status = STATUS_SUCCESS;
-        irp->IoStatus.Information = 9;
-        IoCompleteRequest(irp, IO_NO_INCREMENT);
-    } else if (irp) {
-        /* Re-arm if packet was non-keyboard */
-        irql = KeAcquireSpinLockRaiseToDpc(&ext->queue_lock);
-        ext->pending_read_irp = irp;
-        KeReleaseSpinLock(&ext->queue_lock, irql);
+    uint8_t report_id = buf[3];
+    if (report_id == REPORT_ID_KEYBOARD) {
+        nanosic_complete_hid_report(ext, &buf[3], 9);
+    } else if (report_id == REPORT_ID_CONSUMER) {
+        nanosic_complete_hid_report(ext, &buf[3], 3);
+    } else if (report_id == REPORT_ID_TOUCHPAD) {
+        nanosic_complete_hid_report(ext, &buf[3], 21);
+    } else if (buf[5] == 0x38U && buf[6] == 0x80U && buf[7] == 0xA2U) {
+        /* POGO keyboard attach / detach notification from WN8012 */
+        if ((buf[12] & 0x03U) == 0x03U && !ext->keyboard_attached) {
+            ext->keyboard_attached = TRUE;
+            nanosic_set_indicator_led(ext, ext->capslock_on ? 0xFDU : 0xFCU);
+            nanosic_set_touchpad(ext, TRUE);
+            nanosic_set_backlight(ext, ext->backlight_level);
+        } else if ((buf[12] & 0x03U) == 0x00U && ext->keyboard_attached) {
+            ext->keyboard_attached = FALSE;
+        }
     }
 }
 
@@ -138,9 +267,21 @@ static NTSTATUS NanosicInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
         a->Size = sizeof(HID_DEVICE_ATTRIBUTES);
         a->VendorID = NANOSIC_VENDOR_ID; a->ProductID = NANOSIC_PRODUCT_ID; a->VersionNumber = 0x0100;
         st = STATUS_SUCCESS; info = sizeof(HID_DEVICE_ATTRIBUTES);
+    } else if (code == IOCTL_HID_WRITE_REPORT && Irp->UserBuffer) {
+        uint8_t *b = (uint8_t *)Irp->UserBuffer;
+        if (b[0] == REPORT_ID_KEYBOARD) {
+            ext->capslock_on = (b[1] & 0x02U) ? TRUE : FALSE;
+            nanosic_set_indicator_led(ext, ext->capslock_on ? 0xFDU : 0xFCU);
+        }
+        st = STATUS_SUCCESS; info = 2;
     } else if (code == IOCTL_HID_SET_FEATURE && Irp->UserBuffer) {
         nanosic_set_backlight(ext, *(uint8_t *)Irp->UserBuffer);
         st = STATUS_SUCCESS;
+    } else if (code == IOCTL_HID_GET_FEATURE && Irp->UserBuffer && out_len >= 2) {
+        uint8_t *b = (uint8_t *)Irp->UserBuffer;
+        b[0] = REPORT_ID_TOUCHPAD;
+        b[1] = 3; /* 3 simultaneous contacts */
+        st = STATUS_SUCCESS; info = 2;
     } else if (code == IOCTL_HID_READ_REPORT) {
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->queue_lock);
         IoMarkIrpPending(Irp);
@@ -199,6 +340,7 @@ static NTSTATUS NanosicAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Fdo
     (void)DriverObject;
     NANOSIC_EXT *ext = get_ext(Fdo);
     for (size_t i = 0; i < sizeof(*ext); i++) ((uint8_t *)ext)[i] = 0;
+    ext->backlight_level = 40U;
     KeInitializeSpinLock(&ext->queue_lock);
     Fdo->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
