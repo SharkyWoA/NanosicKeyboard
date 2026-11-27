@@ -1,0 +1,37 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ManufacturerName%
+DriverVer   = 11/28/2026,1.0.0.0
+CatalogFile = WinNanosicKeyboard.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = WinNanosicKeyboard_Inst, ACPI\NANO8030
+
+[WinNanosicKeyboard_Inst.NT]
+CopyFiles = WinNanosicKeyboard_Copy
+
+[WinNanosicKeyboard_Copy]
+WinNanosicKeyboard.sys
+
+[WinNanosicKeyboard_Inst.NT.Services]
+AddService = WinNanosicKeyboard, 0x00000002, WinNanosicKeyboard_Service
+
+[WinNanosicKeyboard_Service]
+DisplayName    = %DeviceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\WinNanosicKeyboard.sys
+
+[Strings]
+ManufacturerName = "WinSheng"
+DeviceDesc       = "Nanosic WN8030 Magnetic Keyboard & Touchpad"
