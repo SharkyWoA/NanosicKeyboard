@@ -40,15 +40,81 @@
 #define REPORT_ID_KEYBOARD      0x05U
 #define REPORT_ID_CONSUMER      0x06U
 #define REPORT_ID_TOUCHPAD      0x19U
+#define REPORT_ID_MOUSE         0x1AU
+#define REPORT_ID_PTP_CAPS      0x1BU
+#define REPORT_ID_PTP_SELECTIVE 0x1CU
+#define REPORT_ID_PTP_THQA      0x1DU
+#define REPORT_ID_PTP_MODE      0x1EU
 #define REPORT_ID_VENDOR_PKT    0x22U
 
-/* Combined HID Report Descriptor: Keyboard (0x05) + Consumer (0x06) + Precision Touchpad (0x19) */
+#define PTP_INPUT_MODE_MOUSE    0x00U
+#define PTP_INPUT_MODE_PTP      0x03U
+
+#pragma pack(push, 1)
+typedef struct _NANOSIC_PTP_FINGER {
+    uint8_t  flags;         /* bit 0 = confidence, bit 1 = tip switch */
+    uint8_t  contact_id;
+    uint16_t x;             /* 0 .. 3047 */
+    uint16_t y;             /* 0 .. 2031 (top-left origin) */
+} NANOSIC_PTP_FINGER;
+
+typedef struct _NANOSIC_PTP_REPORT {
+    uint8_t            report_id;     /* 0x19 */
+    NANOSIC_PTP_FINGER fingers[WN8030_TOUCHPAD_FINGERS];
+    uint16_t           scan_time;     /* 100 us units */
+    uint8_t            contact_count; /* 0 .. 3 */
+    uint8_t            buttons;       /* bit 0 = clickpad button 1 */
+} NANOSIC_PTP_REPORT;
+#pragma pack(pop)
+
+_Static_assert(sizeof(NANOSIC_PTP_REPORT) == 23U, "NANOSIC_PTP_REPORT size mismatch");
+
+static const uint8_t g_PtpThqaBlob[256] = {
+    0xFC, 0x28, 0xFE, 0x84, 0x40, 0xCB, 0x9A, 0x87, 0x0D, 0xBE, 0x57, 0x3C, 0xB6, 0x70, 0x09, 0x88,
+    0x07, 0x97, 0x2D, 0x2B, 0xE3, 0x38, 0x34, 0xB6, 0x6C, 0xED, 0xB0, 0xF7, 0xE5, 0x9C, 0xF6, 0xC2,
+    0x2E, 0x84, 0x1B, 0xE8, 0xB4, 0x51, 0x78, 0x43, 0x1F, 0x28, 0x4B, 0x7C, 0x2D, 0x53, 0xAF, 0xFC,
+    0x47, 0x70, 0x1B, 0x59, 0x6F, 0x74, 0x43, 0xC4, 0xF3, 0x47, 0x18, 0x53, 0x1A, 0xA2, 0xA1, 0x71,
+    0xC7, 0x95, 0x0E, 0x31, 0x55, 0x21, 0xD3, 0xB5, 0x1E, 0xE9, 0x0C, 0xBA, 0xEC, 0xB8, 0x89, 0x19,
+    0x3E, 0xB3, 0xAF, 0x75, 0x81, 0x9D, 0x53, 0xB9, 0x41, 0x57, 0xF4, 0x6D, 0x39, 0x25, 0x29, 0x7C,
+    0x87, 0xD9, 0xB4, 0x98, 0x45, 0x7D, 0xA7, 0x26, 0x9C, 0x65, 0x3B, 0x85, 0x68, 0x89, 0xD7, 0x3B,
+    0xBD, 0xFF, 0x14, 0x67, 0xF2, 0x2B, 0xF0, 0x2A, 0x41, 0x54, 0xF0, 0xFD, 0x2C, 0x66, 0x7C, 0xF8,
+    0xC0, 0x8F, 0x33, 0x13, 0x03, 0xF1, 0xD3, 0xC1, 0x0B, 0x89, 0xD9, 0x1B, 0x62, 0xCD, 0x51, 0xB7,
+    0x80, 0xB8, 0xAF, 0x3A, 0x10, 0xC1, 0x8A, 0x5B, 0xE8, 0x8A, 0x56, 0xF0, 0x8C, 0xAA, 0xFA, 0x35,
+    0xE9, 0x42, 0xC4, 0xD8, 0x55, 0xC3, 0x38, 0xCC, 0x2B, 0x53, 0x5C, 0x69, 0x52, 0xD5, 0xC8, 0x73,
+    0x02, 0x38, 0x7C, 0x73, 0xB6, 0x41, 0xE7, 0xFF, 0x05, 0xD8, 0x2B, 0x79, 0x9A, 0xE2, 0x34, 0x60,
+    0x8F, 0xA3, 0x32, 0x1F, 0x09, 0x78, 0x62, 0xBC, 0x80, 0xE3, 0x0F, 0xBD, 0x65, 0x20, 0x08, 0x13,
+    0xC1, 0xE2, 0xEE, 0x53, 0x2D, 0x86, 0x7E, 0xA7, 0x5A, 0xC5, 0xD3, 0x7D, 0x98, 0xBE, 0x31, 0x48,
+    0x1F, 0xFB, 0xDA, 0xAF, 0xA2, 0xA8, 0x6A, 0x89, 0xD6, 0xBF, 0xF2, 0xD3, 0x32, 0x2A, 0x9A, 0xE4,
+    0xCF, 0x17, 0xB7, 0xB8, 0xF4, 0xE1, 0x33, 0x08, 0x24, 0x8B, 0xC4, 0x43, 0xA5, 0xE5, 0x24, 0xC2
+};
+
+#define PTP_FINGER_ITEM \
+    0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, /* Usage Page (Digitizer), Usage (Finger), Collection (Logical) */ \
+    0x15, 0x00, 0x25, 0x01, 0x35, 0x00, 0x45, 0x01, 0x55, 0x00, 0x65, 0x00, \
+    0x75, 0x01, 0x95, 0x01, \
+    0x09, 0x47, 0x81, 0x02,             /*   Confidence (1 bit) */ \
+    0x09, 0x42, 0x81, 0x02,             /*   Tip Switch (1 bit) */ \
+    0x75, 0x06, 0x95, 0x01, 0x81, 0x03, /*   Padding (6 bits) */ \
+    0x09, 0x51, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x35, 0x00, 0x46, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, /* Contact ID */ \
+    0x05, 0x01, 0x55, 0x0D, 0x65, 0x13, /*   Generic Desktop, UnitExp -3, English Linear (0.001 in) */ \
+    0x09, 0x30, 0x15, 0x00, 0x26, 0xE7, 0x0B, 0x35, 0x00, 0x46, 0x61, 0x0E, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, /* X: 0..3047, 3.681 in */ \
+    0x09, 0x31, 0x15, 0x00, 0x26, 0xEF, 0x07, 0x35, 0x00, 0x46, 0x89, 0x08, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, /* Y: 0..2031, 2.185 in */ \
+    0x55, 0x00, 0x65, 0x00, \
+    0xC0
+
+/* Combined HID Report Descriptor:
+ *   1. Keyboard (0x05)
+ *   2. Consumer Control (0x06)
+ *   3. Windows 11 WHLK Precision Touchpad (0x19 input + 0x1B/0x1C/0x1D features)
+ *   4. Precision Touchpad Configuration TLC (0x1E Input Mode feature)
+ *   5. Standard Relative HID Mouse Fallback (0x1A input, 2-finger scroll + click)
+ */
 static const uint8_t g_NanosicReportDesc[] = {
     /* ---- Collection 1: Keyboard (Report ID 0x05) ---- */
     0x05, 0x01,        /* Usage Page (Generic Desktop Ctrls) */
     0x09, 0x06,        /* Usage (Keyboard) */
     0xA1, 0x01,        /* Collection (Application) */
-    0x85, 0x05,        /*   Report ID (5) */
+    0x85, REPORT_ID_KEYBOARD,
     0x05, 0x07,        /*   Usage Page (Kbrd/Keypad) */
     0x19, 0xE0, 0x29, 0xE7,
     0x15, 0x00, 0x25, 0x01,
@@ -70,7 +136,7 @@ static const uint8_t g_NanosicReportDesc[] = {
     0x05, 0x0C,        /* Usage Page (Consumer) */
     0x09, 0x01,        /* Usage (Consumer Control) */
     0xA1, 0x01,        /* Collection (Application) */
-    0x85, 0x06,        /*   Report ID (6) */
+    0x85, REPORT_ID_CONSUMER,
     0x19, 0x00, 0x2A, 0xFF, 0x02,
     0x15, 0x00, 0x26, 0xFF, 0x02,
     0x75, 0x10, 0x95, 0x01,
@@ -81,45 +147,103 @@ static const uint8_t g_NanosicReportDesc[] = {
     0x05, 0x0D,        /* Usage Page (Digitizer) */
     0x09, 0x05,        /* Usage (Touch Pad) */
     0xA1, 0x01,        /* Collection (Application) */
-    0x85, 0x19,        /*   Report ID (25) */
+    0x85, REPORT_ID_TOUCHPAD,
+    PTP_FINGER_ITEM,
+    PTP_FINGER_ITEM,
+    PTP_FINGER_ITEM,
+    /* Scan Time (16-bit, 100 us units) */
+    0x05, 0x0D,
+    0x55, 0x0C,        /*   Unit Exponent (-4) */
+    0x66, 0x01, 0x10,  /*   Unit (Seconds) */
+    0x15, 0x00, 0x27, 0xFF, 0xFF, 0x00, 0x00,
+    0x35, 0x00, 0x47, 0xFF, 0xFF, 0x00, 0x00,
+    0x75, 0x10, 0x95, 0x01,
+    0x09, 0x56,        /*   Usage (Scan Time) */
+    0x81, 0x02,
+    0x55, 0x00, 0x65, 0x00,
+    /* Contact Count (8-bit) */
+    0x09, 0x54,
+    0x15, 0x00, 0x25, 0x03, 0x35, 0x00, 0x45, 0x03,
+    0x75, 0x08, 0x95, 0x01,
+    0x81, 0x02,
+    /* Clickpad Button 1 (1 bit) + 7-bit pad */
+    0x05, 0x09, 0x09, 0x01,
     0x15, 0x00, 0x25, 0x01, 0x35, 0x00, 0x45, 0x01,
+    0x75, 0x01, 0x95, 0x01,
+    0x81, 0x02,
+    0x75, 0x07, 0x95, 0x01,
+    0x81, 0x03,
+    /* Feature Report 0x1B: Contact Count Maximum (4 bits) + Button Type (1 bit) + 3-bit pad */
+    0x85, REPORT_ID_PTP_CAPS,
+    0x05, 0x0D,
+    0x09, 0x55,        /*   Contact Count Maximum */
+    0x15, 0x00, 0x25, 0x0F, 0x35, 0x00, 0x45, 0x0F,
+    0x75, 0x04, 0x95, 0x01,
+    0xB1, 0x02,
+    0x09, 0x59,        /*   Pad Type / Button Type (0 = ClickPad) */
+    0x15, 0x00, 0x25, 0x01, 0x35, 0x00, 0x45, 0x01,
+    0x75, 0x01, 0x95, 0x01,
+    0xB1, 0x02,
+    0x75, 0x03, 0x95, 0x01,
+    0xB1, 0x03,
+    /* Feature Report 0x1C: Selective Reporting (Surface Switch + Button Switch) */
+    0x85, REPORT_ID_PTP_SELECTIVE,
+    0x09, 0x57,        /*   Surface Switch */
+    0x09, 0x58,        /*   Button Switch */
+    0x15, 0x00, 0x25, 0x01,
     0x75, 0x01, 0x95, 0x02,
-    0x05, 0x09, 0x09, 0x01, 0x09, 0x02,
-    0x81, 0x02,        /*   Buttons 1..2 */
-    0x95, 0x06, 0x81, 0x01,
-    /* Finger 1 */
-    0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02,
-    0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
-    0x09, 0x32, 0x81, 0x02, 0x09, 0x47, 0x81, 0x02,
-    0x95, 0x05, 0x81, 0x03,
-    0x75, 0x08, 0x09, 0x51, 0x95, 0x01, 0x81, 0x02,
-    0x05, 0x01, 0x15, 0x00, 0x26, 0xE7, 0x0B, 0x75, 0x10,
-    0x55, 0x0D, 0x65, 0x13, 0x09, 0x30, 0x35, 0x00, 0x46, 0x61, 0x0E, 0x81, 0x02,
-    0x09, 0x31, 0x26, 0xEF, 0x07, 0x46, 0x89, 0x08, 0x81, 0x02,
+    0xB1, 0x02,
+    0x75, 0x06, 0x95, 0x01,
+    0xB1, 0x03,
+    /* Feature Report 0x1D: Windows PTP THQA Certification Blob (256 bytes) */
+    0x85, REPORT_ID_PTP_THQA,
+    0x06, 0x00, 0xFF,  /*   Usage Page (Vendor Defined 0xFF00) */
+    0x09, 0xC5,        /*   Usage (0xC5) */
+    0x15, 0x00, 0x26, 0xFF, 0x00,
+    0x75, 0x08, 0x96, 0x00, 0x01, /* Report Count (256) */
+    0xB1, 0x02,
     0xC0,
-    /* Finger 2 */
-    0xA1, 0x02,
-    0x05, 0x0D, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
-    0x09, 0x32, 0x81, 0x02, 0x09, 0x47, 0x81, 0x02,
-    0x95, 0x05, 0x81, 0x03,
-    0x75, 0x08, 0x09, 0x51, 0x95, 0x01, 0x81, 0x02,
-    0x05, 0x01, 0x15, 0x00, 0x26, 0xE7, 0x0B, 0x75, 0x10,
-    0x55, 0x0D, 0x65, 0x13, 0x09, 0x30, 0x35, 0x00, 0x46, 0x61, 0x0E, 0x81, 0x02,
-    0x09, 0x31, 0x26, 0xEF, 0x07, 0x46, 0x89, 0x08, 0x81, 0x02,
+
+    /* ---- Collection 4: Precision Touchpad Configuration (Report ID 0x1E) ---- */
+    0x05, 0x0D,        /* Usage Page (Digitizer) */
+    0x09, 0x0E,        /* Usage (Configuration) */
+    0xA1, 0x01,        /* Collection (Application) */
+    0x85, REPORT_ID_PTP_MODE,
+    0x09, 0x23,        /*   Usage (Device Settings) */
+    0xA1, 0x02,        /*   Collection (Logical) */
+    0x09, 0x52,        /*     Usage (Input Mode) */
+    0x15, 0x00, 0x25, 0x0A,
+    0x75, 0x08, 0x95, 0x01,
+    0xB1, 0x02,        /*     Feature (Data,Var,Abs) */
     0xC0,
-    /* Finger 3 */
-    0xA1, 0x02,
-    0x05, 0x0D, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
-    0x09, 0x32, 0x81, 0x02, 0x09, 0x47, 0x81, 0x02,
-    0x95, 0x05, 0x81, 0x03,
-    0x75, 0x08, 0x09, 0x51, 0x95, 0x01, 0x81, 0x02,
-    0x05, 0x01, 0x15, 0x00, 0x26, 0xE7, 0x0B, 0x75, 0x10,
-    0x55, 0x0D, 0x65, 0x13, 0x09, 0x30, 0x35, 0x00, 0x46, 0x61, 0x0E, 0x81, 0x02,
-    0x09, 0x31, 0x26, 0xEF, 0x07, 0x46, 0x89, 0x08, 0x81, 0x02,
     0xC0,
-    /* Contact Count + Max Contacts Feature (0x55) */
-    0x05, 0x0D, 0x09, 0x54, 0x95, 0x01, 0x75, 0x08, 0x15, 0x00, 0x25, 0x08, 0x81, 0x02,
-    0x09, 0x55, 0xB1, 0x02,
+
+    /* ---- Collection 5: Standard Relative Mouse Fallback (Report ID 0x1A) ---- */
+    0x05, 0x01,        /* Usage Page (Generic Desktop) */
+    0x09, 0x02,        /* Usage (Mouse) */
+    0xA1, 0x01,        /* Collection (Application) */
+    0x85, REPORT_ID_MOUSE,
+    0x09, 0x01,        /*   Usage (Pointer) */
+    0xA1, 0x00,        /*   Collection (Physical) */
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x02,
+    0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x02,
+    0x81, 0x02,        /*     Buttons 1..2 */
+    0x75, 0x06, 0x95, 0x01,
+    0x81, 0x03,        /*     Padding (6 bits) */
+    0x05, 0x01,
+    0x09, 0x30, 0x09, 0x31, /* X, Y */
+    0x16, 0x01, 0x80,  /*     Logical Min (-32767) */
+    0x26, 0xFF, 0x7F,  /*     Logical Max (32767) */
+    0x75, 0x10, 0x95, 0x02,
+    0x81, 0x06,        /*     Input (Data,Var,Rel) */
+    0x09, 0x38,        /*     Wheel */
+    0x15, 0x81, 0x25, 0x7F, /* Logical Min (-127), Max (127) */
+    0x75, 0x08, 0x95, 0x01,
+    0x81, 0x06,        /*     Input (Data,Var,Rel) */
+    0x05, 0x0C, 0x0A, 0x38, 0x02, /* AC Pan (Horizontal Wheel) */
+    0x81, 0x06,        /*     Input (Data,Var,Rel) */
+    0xC0,
     0xC0
 };
 
@@ -144,6 +268,13 @@ typedef struct _NANOSIC_EXT {
     BOOLEAN        keyboard_attached;
     uint8_t        backlight_level;
     BOOLEAN        capslock_on;
+    volatile uint8_t input_mode;          /* 0 = Mouse (0x1A), 3 = Windows PTP (0x19) */
+    volatile uint8_t selective_reporting; /* bit 0 = surface, bit 1 = button */
+    struct wn8030_pointer pointer;
+    NANOSIC_PTP_FINGER prev_ptp[WN8030_TOUCHPAD_FINGERS];
+    uint8_t        prev_ptp_count;
+    uint8_t        prev_ptp_buttons;
+    unsigned       diag_tp_logs;
 } NANOSIC_EXT;
 
 static NANOSIC_EXT *get_ext(PDEVICE_OBJECT Dev) {
@@ -229,12 +360,106 @@ static void nanosic_complete_hid_report(NANOSIC_EXT *ext, const uint8_t *src, si
     IoCompleteRequest(irp, IO_NO_INCREMENT);
 }
 
-static VOID NanosicReadFrame(NANOSIC_EXT *ext) {
+static void nanosic_append_str(char *dst, size_t *pos, size_t cap, const char *s) {
+    while (*s && *pos + 1 < cap) dst[(*pos)++] = *s++;
+}
+
+static void nanosic_append_hex2(char *dst, size_t *pos, size_t cap, uint8_t v) {
+    static const char hex[] = "0123456789ABCDEF";
+    if (*pos + 2 < cap) {
+        dst[(*pos)++] = hex[(v >> 4) & 0xFU];
+        dst[(*pos)++] = hex[v & 0xFU];
+    }
+}
+
+static void nanosic_emit_touchpad(NANOSIC_EXT *ext, const uint8_t raw[WN8030_TOUCHPAD_REPORT]) {
+    uint8_t tp[WN8030_TOUCHPAD_REPORT];
+    wn8030_touchpad_report(raw, tp);
+
+    uint8_t mode = __atomic_load_n(&ext->input_mode, __ATOMIC_ACQUIRE);
+    if (ext->diag_tp_logs < 12U) {
+        char line[128];
+        size_t pos = 0;
+        nanosic_append_str(line, &pos, sizeof(line), "TP mode=");
+        nanosic_append_hex2(line, &pos, sizeof(line), mode);
+        nanosic_append_str(line, &pos, sizeof(line), " raw=");
+        for (size_t i = 0; i < 10U; ++i) {
+            nanosic_append_hex2(line, &pos, sizeof(line), raw[i]);
+            if (i + 1U < 10U) nanosic_append_str(line, &pos, sizeof(line), " ");
+        }
+        nanosic_append_str(line, &pos, sizeof(line), " cnt=");
+        nanosic_append_hex2(line, &pos, sizeof(line), raw[WN8030_TOUCHPAD_REPORT - 1U]);
+        nanosic_append_str(line, &pos, sizeof(line), "\r\n");
+        line[pos] = 0;
+        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", line);
+        ext->diag_tp_logs++;
+    }
+
+    if (mode == PTP_INPUT_MODE_PTP) {
+        uint8_t sel = __atomic_load_n(&ext->selective_reporting, __ATOMIC_ACQUIRE);
+        NANOSIC_PTP_REPORT ptp;
+        for (size_t i = 0; i < sizeof(ptp); i++) ((uint8_t *)&ptp)[i] = 0;
+        ptp.report_id = REPORT_ID_TOUCHPAD;
+        ptp.scan_time = hid_scan_time_100us();
+        ptp.buttons = (sel & 0x02U) ? ((tp[1] & 0x01U) ? 1U : 0U) : 0U;
+
+        uint8_t active_n = 0;
+        uint8_t out_n = 0;
+        if (sel & 0x01U) {
+            for (uint32_t f = 0; f < WN8030_TOUCHPAD_FINGERS && active_n < WN8030_TOUCHPAD_FINGERS; ++f) {
+                const uint8_t *p = tp + 2U + 6U * f;
+                if (!(p[0] & 0x01U))
+                    continue;
+                uint16_t x = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
+                uint16_t y_flip = (uint16_t)((uint16_t)p[4] | ((uint16_t)p[5] << 8));
+                if (x > WN8030_TOUCHPAD_X_MAX) x = WN8030_TOUCHPAD_X_MAX;
+                /* Restore top-left origin (0 at hinge/top, Y_MAX at user/bottom) for Windows PTP */
+                uint16_t y = (y_flip <= WN8030_TOUCHPAD_Y_MAX) ? (uint16_t)(WN8030_TOUCHPAD_Y_MAX - y_flip) : 0U;
+                ptp.fingers[out_n].flags = (uint8_t)(((p[0] & 0x04U) ? 0x01U : 0x00U) | 0x02U); /* Conf | Tip */
+                ptp.fingers[out_n].contact_id = p[1];
+                ptp.fingers[out_n].x = x;
+                ptp.fingers[out_n].y = y;
+                out_n++;
+                active_n++;
+            }
+        }
+        /* Append explicit lift-off (Confidence=1, Tip=0) for any previously active contact now gone */
+        for (uint8_t p = 0; p < ext->prev_ptp_count && out_n < WN8030_TOUCHPAD_FINGERS; ++p) {
+            uint8_t pid = ext->prev_ptp[p].contact_id;
+            BOOLEAN still_down = FALSE;
+            for (uint8_t i = 0; i < active_n; ++i) {
+                if (ptp.fingers[i].contact_id == pid) { still_down = TRUE; break; }
+            }
+            if (!still_down) {
+                ptp.fingers[out_n] = ext->prev_ptp[p];
+                ptp.fingers[out_n].flags = 0x01U; /* Confidence=1, Tip=0 = clean lift */
+                out_n++;
+            }
+        }
+
+        ext->prev_ptp_count = active_n;
+        for (uint8_t i = 0; i < active_n; ++i)
+            ext->prev_ptp[i] = ptp.fingers[i];
+
+        if (out_n == 0 && ptp.buttons == ext->prev_ptp_buttons)
+            return;
+        ext->prev_ptp_buttons = ptp.buttons;
+        ptp.contact_count = out_n;
+        nanosic_complete_hid_report(ext, (const uint8_t *)&ptp, sizeof(ptp));
+    } else {
+        uint8_t ptr[WN8030_POINTER_REPORT];
+        unsigned ptr_len = wn8030_pointer_report(&ext->pointer, tp, ptr);
+        if (ptr_len > 0)
+            nanosic_complete_hid_report(ext, ptr, ptr_len);
+    }
+}
+
+static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext) {
     static const uint8_t reg = WN8030_REG_READ;
     uint8_t buf[WN8030_FRAME_BYTES];
     if (geni_i2c_start_read_buffer(&ext->bus, &reg, 1, buf, sizeof(buf)) ||
         !nanosic_wait_transfer(&ext->bus) || buf[0] != 0x57U || buf[2] == 0)
-        return;
+        return FALSE;
 
     uint8_t report_id = buf[3];
     if (report_id == REPORT_ID_KEYBOARD) {
@@ -242,28 +467,35 @@ static VOID NanosicReadFrame(NANOSIC_EXT *ext) {
     } else if (report_id == REPORT_ID_CONSUMER) {
         nanosic_complete_hid_report(ext, &buf[3], 3);
     } else if (report_id == REPORT_ID_TOUCHPAD) {
-        uint8_t tp[WN8030_TOUCHPAD_REPORT];
-        wn8030_touchpad_report(&buf[3], tp);
-        nanosic_complete_hid_report(ext, tp, sizeof(tp));
+        nanosic_emit_touchpad(ext, &buf[3]);
     } else if (buf[5] == 0x38U && buf[6] == 0x80U && buf[7] == 0xA2U) {
         /* POGO keyboard attach / detach notification from WN8012 */
-        if ((buf[12] & 0x03U) == 0x03U && !ext->keyboard_attached) {
+        if ((buf[12] & 0x03U) == 0x03U) {
             ext->keyboard_attached = TRUE;
+            nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
             nanosic_set_indicator_led(ext, __atomic_load_n(&ext->capslock_on, __ATOMIC_RELAXED) ? 0xFDU : 0xFCU);
             nanosic_set_touchpad(ext, TRUE);
             nanosic_set_backlight(ext, __atomic_load_n(&ext->backlight_level, __ATOMIC_RELAXED));
+            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "Attach: kbd_pwr+tp_en+bl\r\n");
         } else if ((buf[12] & 0x03U) == 0x00U && ext->keyboard_attached) {
             ext->keyboard_attached = FALSE;
         }
     }
+    return TRUE;
 }
 
 static VOID NanosicIrqWork(PDEVICE_OBJECT Dev, PVOID Context) {
     (void)Dev;
     NANOSIC_EXT *ext = (NANOSIC_EXT *)Context;
     ULONG events = __atomic_exchange_n(&ext->work_events, 0, __ATOMIC_ACQ_REL);
-    if (events & NANOSIC_EVENT_INPUT)
-        NanosicReadFrame(ext);
+    if (events & NANOSIC_EVENT_INPUT) {
+        for (unsigned n = 0; n < 4U; ++n) {
+            if (!NanosicReadFrame(ext))
+                break;
+            if (!sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ))
+                break;
+        }
+    }
     if (events & NANOSIC_EVENT_LED)
         nanosic_set_indicator_led(ext, __atomic_load_n(&ext->capslock_on, __ATOMIC_RELAXED) ? 0xFDU : 0xFCU);
     if (events & NANOSIC_EVENT_BACKLIGHT)
@@ -318,36 +550,73 @@ static NTSTATUS NanosicInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
     } else if (code == IOCTL_HID_GET_DEVICE_ATTRIBUTES && Irp->UserBuffer && out_len >= sizeof(HID_DEVICE_ATTRIBUTES)) {
         HID_DEVICE_ATTRIBUTES *a = (HID_DEVICE_ATTRIBUTES *)Irp->UserBuffer;
         a->Size = sizeof(HID_DEVICE_ATTRIBUTES);
-        a->VendorID = NANOSIC_VENDOR_ID; a->ProductID = NANOSIC_PRODUCT_ID; a->VersionNumber = 0x0100;
+        a->VendorID = NANOSIC_VENDOR_ID; a->ProductID = NANOSIC_PRODUCT_ID; a->VersionNumber = 0x0108;
         st = STATUS_SUCCESS; info = sizeof(HID_DEVICE_ATTRIBUTES);
-    } else if ((code == IOCTL_HID_WRITE_REPORT || code == IOCTL_HID_SET_FEATURE) && Irp->UserBuffer &&
-               sl->Parameters.DeviceIoControl.InputBufferLength >= sizeof(HID_XFER_PACKET)) {
+    } else if (code == IOCTL_HID_WRITE_REPORT && Irp->UserBuffer) {
         HID_XFER_PACKET *packet = (HID_XFER_PACKET *)Irp->UserBuffer;
-        if (!packet->reportBuffer || packet->reportBufferLen < 2) {
+        if (!packet->reportBuffer || packet->reportBufferLen < 2U) {
             st = STATUS_BUFFER_TOO_SMALL;
         } else if (!__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE) ||
                    !ExAcquireRundownProtection(&ext->work_rundown)) {
             st = STATUS_DEVICE_NOT_READY;
         } else {
-            if (code == IOCTL_HID_WRITE_REPORT && packet->reportId == REPORT_ID_KEYBOARD) {
+            if (packet->reportId == REPORT_ID_KEYBOARD) {
                 __atomic_store_n(&ext->capslock_on, (packet->reportBuffer[1] & 0x02U) != 0, __ATOMIC_RELAXED);
                 __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_LED, __ATOMIC_RELEASE);
                 st = STATUS_SUCCESS; info = 2;
-            } else if (code == IOCTL_HID_SET_FEATURE && packet->reportId == REPORT_ID_TOUCHPAD) {
-                __atomic_store_n(&ext->backlight_level, packet->reportBuffer[1], __ATOMIC_RELAXED);
-                __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_BACKLIGHT, __ATOMIC_RELEASE);
-                st = STATUS_SUCCESS; info = 2;
+                if (__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE))
+                    KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
             }
-            if (NT_SUCCESS(st) && __atomic_load_n(&ext->started, __ATOMIC_ACQUIRE))
-                KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
             ExReleaseRundownProtection(&ext->work_rundown);
         }
-    } else if (code == IOCTL_HID_GET_FEATURE && Irp->UserBuffer && out_len >= sizeof(HID_XFER_PACKET)) {
+    } else if (code == IOCTL_HID_SET_FEATURE && Irp->UserBuffer) {
         HID_XFER_PACKET *packet = (HID_XFER_PACKET *)Irp->UserBuffer;
-        if (packet->reportId == REPORT_ID_TOUCHPAD && packet->reportBuffer && packet->reportBufferLen >= 2) {
-            packet->reportBuffer[0] = REPORT_ID_TOUCHPAD;
-            packet->reportBuffer[1] = 3;
+        if (!packet->reportBuffer || packet->reportBufferLen < 2U) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else if (packet->reportId == REPORT_ID_PTP_MODE) {
+            uint8_t mode = packet->reportBuffer[1];
+            __atomic_store_n(&ext->input_mode, mode, __ATOMIC_RELEASE);
+            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log",
+                         mode == PTP_INPUT_MODE_PTP ? "SET_FEATURE: InputMode=3 (PTP)\r\n"
+                                                    : "SET_FEATURE: InputMode=Mouse\r\n");
             st = STATUS_SUCCESS; info = 2;
+        } else if (packet->reportId == REPORT_ID_PTP_SELECTIVE) {
+            __atomic_store_n(&ext->selective_reporting, (uint8_t)(packet->reportBuffer[1] & 0x03U), __ATOMIC_RELEASE);
+            st = STATUS_SUCCESS; info = 2;
+        } else if (packet->reportId == REPORT_ID_TOUCHPAD) {
+            if (__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE) && ExAcquireRundownProtection(&ext->work_rundown)) {
+                __atomic_store_n(&ext->backlight_level, packet->reportBuffer[1], __ATOMIC_RELAXED);
+                __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_BACKLIGHT, __ATOMIC_RELEASE);
+                KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+                ExReleaseRundownProtection(&ext->work_rundown);
+                st = STATUS_SUCCESS; info = 2;
+            } else {
+                st = STATUS_DEVICE_NOT_READY;
+            }
+        }
+    } else if (code == IOCTL_HID_GET_FEATURE && Irp->UserBuffer) {
+        HID_XFER_PACKET *packet = (HID_XFER_PACKET *)Irp->UserBuffer;
+        if (!packet->reportBuffer) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else if ((packet->reportId == REPORT_ID_PTP_CAPS || packet->reportId == REPORT_ID_TOUCHPAD) &&
+                   packet->reportBufferLen >= 2U) {
+            packet->reportBuffer[0] = packet->reportId;
+            packet->reportBuffer[1] = (uint8_t)WN8030_TOUCHPAD_FINGERS; /* MaxContacts=3, ButtonType=0 (ClickPad) */
+            st = STATUS_SUCCESS; info = 2;
+        } else if (packet->reportId == REPORT_ID_PTP_SELECTIVE && packet->reportBufferLen >= 2U) {
+            packet->reportBuffer[0] = REPORT_ID_PTP_SELECTIVE;
+            packet->reportBuffer[1] = __atomic_load_n(&ext->selective_reporting, __ATOMIC_ACQUIRE);
+            st = STATUS_SUCCESS; info = 2;
+        } else if (packet->reportId == REPORT_ID_PTP_MODE && packet->reportBufferLen >= 2U) {
+            packet->reportBuffer[0] = REPORT_ID_PTP_MODE;
+            packet->reportBuffer[1] = __atomic_load_n(&ext->input_mode, __ATOMIC_ACQUIRE);
+            st = STATUS_SUCCESS; info = 2;
+        } else if (packet->reportId == REPORT_ID_PTP_THQA &&
+                   packet->reportBufferLen >= (1U + sizeof(g_PtpThqaBlob))) {
+            packet->reportBuffer[0] = REPORT_ID_PTP_THQA;
+            for (size_t i = 0; i < sizeof(g_PtpThqaBlob); i++)
+                packet->reportBuffer[1U + i] = g_PtpThqaBlob[i];
+            st = STATUS_SUCCESS; info = 1U + sizeof(g_PtpThqaBlob);
         }
     } else if (code == IOCTL_HID_READ_REPORT) {
         return hid_queue_read(&ext->read, Irp);
@@ -529,9 +798,18 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
         ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart: FAIL load_firmware\r\n");
         return status;
     }
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart: OK fw_loaded+irq_arming\r\n");
+    /* Enable keyboard power + touchpad + backlight immediately for covers already attached at boot */
+    ws_sleep_ms(20);
+    nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
+    ws_sleep_ms(10);
+    nanosic_set_touchpad(ext, TRUE);
+    ws_sleep_ms(10);
+    nanosic_set_backlight(ext, ext->backlight_level);
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart: OK fw_loaded+tp_enabled+irq_arming\r\n");
 
     ext->keyboard_attached = FALSE;
+    __atomic_store_n(&ext->input_mode, PTP_INPUT_MODE_MOUSE, __ATOMIC_RELAXED);
+    __atomic_store_n(&ext->selective_reporting, 0x03U, __ATOMIC_RELAXED);
     __atomic_store_n(&ext->work_events, 0, __ATOMIC_RELAXED);
     ExInitializeRundownProtection(&ext->work_rundown);
     KeInitializeDpc(&ext->irq_dpc, NanosicIrqDpc, ext);
@@ -550,15 +828,17 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
         hid_enable_read(&ext->read);
         __atomic_store_n(&ext->started, 1, __ATOMIC_RELEASE);
         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_KBD_IRQ, 1, TRUE);
+        if (sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ)) {
+            __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_INPUT, __ATOMIC_RELEASE);
+            KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+        }
     }
     return status;
 }
 
 static VOID NanosicStop(NANOSIC_EXT *ext) {
     __atomic_store_n(&ext->started, 0, __ATOMIC_RELEASE);
-    PIRP read = hid_take_read(&ext->read, TRUE);
-    if (read)
-        hid_complete_irp(read, STATUS_DEVICE_NOT_READY, 0);
+    hid_stop_reads(&ext->read, STATUS_DEVICE_NOT_READY);
     if (ext->irq_obj) {
         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_KBD_IRQ, 1, FALSE);
         IO_DISCONNECT_INTERRUPT_PARAMETERS connection = { CONNECT_LINE_BASED, { ext->irq_obj } };
