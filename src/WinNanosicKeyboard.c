@@ -33,6 +33,7 @@
 #define NANOSIC_EVENT_INPUT     0x01U
 #define NANOSIC_EVENT_LED       0x02U
 #define NANOSIC_EVENT_BACKLIGHT 0x04U
+#define NANOSIC_EVENT_HALL      0x08U
 
 #define NANOSIC_VENDOR_ID       0x15D9U
 #define NANOSIC_PRODUCT_ID      0x00A3U
@@ -268,6 +269,11 @@ typedef struct _NANOSIC_EXT {
     BOOLEAN        keyboard_attached;
     uint8_t        backlight_level;
     BOOLEAN        capslock_on;
+    volatile LONG  lid_closed;
+    volatile LONG  tablet_mode;
+    volatile LONG  input_enabled;         /* Linux hid-nanosic-wn8030: !lid_closed && !tablet_mode */
+    PCALLBACK_OBJECT hall_cb_obj;
+    PVOID          hall_cb_reg;
     volatile uint8_t input_mode;          /* 0 = Mouse (0x1A), 3 = Windows PTP (0x19) */
     volatile uint8_t selective_reporting; /* bit 0 = surface, bit 1 = button */
     struct wn8030_pointer pointer;
@@ -454,6 +460,77 @@ static void nanosic_emit_touchpad(NANOSIC_EXT *ext, const uint8_t raw[WN8030_TOU
     }
 }
 
+static void nanosic_release_all_inputs(NANOSIC_EXT *ext) {
+    uint8_t kbd_rel[WN8030_KEYBOARD_REPORT];
+    uint8_t cons_rel[WN8030_CONSUMER_REPORT];
+    uint8_t tp_rel[WN8030_TOUCHPAD_REPORT];
+    wn8030_release_reports(kbd_rel, cons_rel, tp_rel);
+    nanosic_complete_hid_report(ext, kbd_rel, sizeof(kbd_rel));
+    nanosic_complete_hid_report(ext, cons_rel, sizeof(cons_rel));
+
+    uint8_t mode = __atomic_load_n(&ext->input_mode, __ATOMIC_ACQUIRE);
+    if (mode == PTP_INPUT_MODE_PTP) {
+        if (ext->prev_ptp_count > 0 || ext->prev_ptp_buttons != 0) {
+            NANOSIC_PTP_REPORT ptp;
+            for (size_t i = 0; i < sizeof(ptp); i++) ((uint8_t *)&ptp)[i] = 0;
+            ptp.report_id = REPORT_ID_TOUCHPAD;
+            ptp.scan_time = hid_scan_time_100us();
+            ptp.contact_count = ext->prev_ptp_count;
+            for (uint8_t p = 0; p < ext->prev_ptp_count && p < WN8030_TOUCHPAD_FINGERS; ++p) {
+                ptp.fingers[p] = ext->prev_ptp[p];
+                ptp.fingers[p].flags = 0x01U; /* Conf=1, Tip=0 clean lift */
+            }
+            ext->prev_ptp_count = 0;
+            ext->prev_ptp_buttons = 0;
+            nanosic_complete_hid_report(ext, (const uint8_t *)&ptp, sizeof(ptp));
+        }
+    } else {
+        uint8_t ptr[WN8030_POINTER_REPORT];
+        unsigned ptr_len = wn8030_pointer_report(&ext->pointer, tp_rel, ptr);
+        if (ptr_len > 0)
+            nanosic_complete_hid_report(ext, ptr, ptr_len);
+    }
+}
+
+static void nanosic_apply_input_state(NANOSIC_EXT *ext) {
+    BOOLEAN lid = (__atomic_load_n(&ext->lid_closed, __ATOMIC_ACQUIRE) != 0);
+    BOOLEAN tab = (__atomic_load_n(&ext->tablet_mode, __ATOMIC_ACQUIRE) != 0);
+    BOOLEAN enable = (!lid && !tab);
+    BOOLEAN prev = (__atomic_load_n(&ext->input_enabled, __ATOMIC_ACQUIRE) != 0);
+
+    if (enable != prev) {
+        __atomic_store_n(&ext->input_enabled, enable ? 1 : 0, __ATOMIC_RELEASE);
+        if (!enable)
+            nanosic_release_all_inputs(ext);
+        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log",
+                     enable ? "Hall: unfolded/open -> input ENABLED (tp+led+bl ON)\r\n"
+                            : "Hall: folded-back/lid-closed -> input SUPPRESSED (tp+led+bl OFF)\r\n");
+    }
+
+    nanosic_set_touchpad(ext, enable);
+    if (enable) {
+        nanosic_set_indicator_led(ext, __atomic_load_n(&ext->capslock_on, __ATOMIC_RELAXED) ? WN8030_LED_CAPS_ON : WN8030_LED_CAPS_OFF);
+        nanosic_set_indicator_led(ext, WN8030_LED_MIC_OFF);
+        nanosic_set_backlight(ext, __atomic_load_n(&ext->backlight_level, __ATOMIC_RELAXED));
+    } else {
+        nanosic_set_indicator_led(ext, WN8030_LED_CAPS_OFF);
+        nanosic_set_indicator_led(ext, WN8030_LED_MIC_OFF);
+        nanosic_set_backlight(ext, 0U);
+    }
+}
+
+static VOID NanosicHallCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    (void)Argument2;
+    NANOSIC_EXT *ext = (NANOSIC_EXT *)CallbackContext;
+    if (!ext || !__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE))
+        return;
+    ULONG mask = (ULONG)(uintptr_t)Argument1;
+    __atomic_store_n(&ext->lid_closed,  (mask & 1U) ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&ext->tablet_mode, (mask & 2U) ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_HALL, __ATOMIC_RELEASE);
+    KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+}
+
 static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext) {
     static const uint8_t reg = WN8030_REG_READ;
     uint8_t buf[WN8030_FRAME_BYTES];
@@ -461,24 +538,35 @@ static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext) {
         !nanosic_wait_transfer(&ext->bus) || buf[0] != 0x57U || buf[2] == 0)
         return FALSE;
 
+    BOOLEAN enabled = (__atomic_load_n(&ext->input_enabled, __ATOMIC_ACQUIRE) != 0);
+    if (enabled && ext->tlmm_va) {
+        BOOLEAN hw_lid = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_LID);
+        BOOLEAN hw_tab = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_TABLET);
+        if (hw_lid || hw_tab) {
+            __atomic_store_n(&ext->lid_closed, hw_lid ? 1 : 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&ext->tablet_mode, hw_tab ? 1 : 0, __ATOMIC_RELEASE);
+            nanosic_apply_input_state(ext);
+            enabled = FALSE;
+        }
+    }
+
     uint8_t report_id = buf[3];
     if (report_id == REPORT_ID_KEYBOARD) {
-        nanosic_complete_hid_report(ext, &buf[3], 9);
+        if (enabled) nanosic_complete_hid_report(ext, &buf[3], 9);
     } else if (report_id == REPORT_ID_CONSUMER) {
-        nanosic_complete_hid_report(ext, &buf[3], 3);
+        if (enabled) nanosic_complete_hid_report(ext, &buf[3], 3);
     } else if (report_id == REPORT_ID_TOUCHPAD) {
-        nanosic_emit_touchpad(ext, &buf[3]);
+        if (enabled) nanosic_emit_touchpad(ext, &buf[3]);
     } else if (buf[5] == 0x38U && buf[6] == 0x80U && buf[7] == 0xA2U) {
         /* POGO keyboard attach / detach notification from WN8012 */
         if ((buf[12] & 0x03U) == 0x03U) {
             ext->keyboard_attached = TRUE;
             nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
-            nanosic_set_indicator_led(ext, __atomic_load_n(&ext->capslock_on, __ATOMIC_RELAXED) ? 0xFDU : 0xFCU);
-            nanosic_set_touchpad(ext, TRUE);
-            nanosic_set_backlight(ext, __atomic_load_n(&ext->backlight_level, __ATOMIC_RELAXED));
-            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "Attach: kbd_pwr+tp_en+bl\r\n");
+            nanosic_apply_input_state(ext);
+            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "Attach: kbd_pwr+sync_hall_state\r\n");
         } else if ((buf[12] & 0x03U) == 0x00U && ext->keyboard_attached) {
             ext->keyboard_attached = FALSE;
+            nanosic_release_all_inputs(ext);
         }
     }
     return TRUE;
@@ -488,6 +576,9 @@ static VOID NanosicIrqWork(PDEVICE_OBJECT Dev, PVOID Context) {
     (void)Dev;
     NANOSIC_EXT *ext = (NANOSIC_EXT *)Context;
     ULONG events = __atomic_exchange_n(&ext->work_events, 0, __ATOMIC_ACQ_REL);
+    if (events & NANOSIC_EVENT_HALL) {
+        nanosic_apply_input_state(ext);
+    }
     if (events & NANOSIC_EVENT_INPUT) {
         for (unsigned n = 0; n < 4U; ++n) {
             if (!NanosicReadFrame(ext))
@@ -496,9 +587,9 @@ static VOID NanosicIrqWork(PDEVICE_OBJECT Dev, PVOID Context) {
                 break;
         }
     }
-    if (events & NANOSIC_EVENT_LED)
-        nanosic_set_indicator_led(ext, __atomic_load_n(&ext->capslock_on, __ATOMIC_RELAXED) ? 0xFDU : 0xFCU);
-    if (events & NANOSIC_EVENT_BACKLIGHT)
+    if ((events & NANOSIC_EVENT_LED) && __atomic_load_n(&ext->input_enabled, __ATOMIC_ACQUIRE))
+        nanosic_set_indicator_led(ext, __atomic_load_n(&ext->capslock_on, __ATOMIC_RELAXED) ? WN8030_LED_CAPS_ON : WN8030_LED_CAPS_OFF);
+    if ((events & NANOSIC_EVENT_BACKLIGHT) && __atomic_load_n(&ext->input_enabled, __ATOMIC_ACQUIRE))
         nanosic_set_backlight(ext, __atomic_load_n(&ext->backlight_level, __ATOMIC_RELAXED));
 
     __atomic_store_n(&ext->work_queued, 0, __ATOMIC_RELEASE);
@@ -798,14 +889,20 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
         ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart: FAIL load_firmware\r\n");
         return status;
     }
-    /* Enable keyboard power + touchpad + backlight immediately for covers already attached at boot */
+    /* Read initial Hall sensors (GPIO 171 lid, GPIO 172 tablet fold-back, active-low) and sync MCU */
+    sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_HALL_LID, 0U, 0U, TLMM_PULL_UP, FALSE);
+    sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_HALL_TABLET, 0U, 0U, TLMM_PULL_UP, FALSE);
+    BOOLEAN init_lid = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_LID);
+    BOOLEAN init_tab = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_TABLET);
+    __atomic_store_n(&ext->lid_closed, init_lid ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&ext->tablet_mode, init_tab ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&ext->input_enabled, (!init_lid && !init_tab) ? 1 : 0, __ATOMIC_RELEASE);
+
     ws_sleep_ms(20);
     nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
     ws_sleep_ms(10);
-    nanosic_set_touchpad(ext, TRUE);
-    ws_sleep_ms(10);
-    nanosic_set_backlight(ext, ext->backlight_level);
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart: OK fw_loaded+tp_enabled+irq_arming\r\n");
+    nanosic_apply_input_state(ext);
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v1.0.9.0: OK fw_loaded+hall_cb+irq_arming\r\n");
 
     ext->keyboard_attached = FALSE;
     __atomic_store_n(&ext->input_mode, PTP_INPUT_MODE_MOUSE, __ATOMIC_RELAXED);
@@ -816,6 +913,18 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
     ext->work_item = IoAllocateWorkItem(Dev);
     if (!ext->work_item)
         return STATUS_INSUFFICIENT_RESOURCES;
+
+    /* Subscribe to interrupt-driven Hall state notifications from WinQcomSensors (ZERO polling) */
+    {
+        static const WCHAR cb_name[] = L"\\Callback\\WinShengHallState";
+        UNICODE_STRING u;
+        OBJECT_ATTRIBUTES oa;
+        RtlInitUnicodeString(&u, cb_name);
+        InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&ext->hall_cb_obj, &oa, TRUE, TRUE)) && ext->hall_cb_obj) {
+            ext->hall_cb_reg = ExRegisterCallback(ext->hall_cb_obj, NanosicHallCallback, ext);
+        }
+    }
 
     IO_CONNECT_INTERRUPT_PARAMETERS connection = {0};
     connection.Version = CONNECT_LINE_BASED;
@@ -838,6 +947,14 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
 
 static VOID NanosicStop(NANOSIC_EXT *ext) {
     __atomic_store_n(&ext->started, 0, __ATOMIC_RELEASE);
+    if (ext->hall_cb_reg) {
+        ExUnregisterCallback(ext->hall_cb_reg);
+        ext->hall_cb_reg = NULL;
+    }
+    if (ext->hall_cb_obj) {
+        ObDereferenceObject(ext->hall_cb_obj);
+        ext->hall_cb_obj = NULL;
+    }
     hid_stop_reads(&ext->read, STATUS_DEVICE_NOT_READY);
     if (ext->irq_obj) {
         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_KBD_IRQ, 1, FALSE);
