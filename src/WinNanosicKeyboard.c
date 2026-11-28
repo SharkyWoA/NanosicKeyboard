@@ -610,6 +610,13 @@ static NTSTATUS NanosicAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Fdo
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS NanosicPower(PDEVICE_OBJECT Dev, PIRP Irp) {
+    HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
+    PoStartNextPowerIrp(Irp);
+    IoSkipCurrentIrpStackLocation(Irp);
+    return PoCallDriver(h->NextDeviceObject, Irp);
+}
+
 static NTSTATUS NanosicPassThrough(PDEVICE_OBJECT Dev, PIRP Irp) {
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
     IoSkipCurrentIrpStackLocation(Irp);
@@ -623,6 +630,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     DriverObject->DriverExtension->AddDevice = NanosicAddDevice;
     for (int i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) DriverObject->MajorFunction[i] = NanosicPassThrough;
     DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = NanosicInternalIoctl;
+    DriverObject->MajorFunction[IRP_MJ_POWER] = NanosicPower;
     DriverObject->MajorFunction[IRP_MJ_PNP] = NanosicPnp;
 
     HID_MINIDRIVER_REGISTRATION reg = { 1, DriverObject, RegistryPath, sizeof(NANOSIC_EXT), FALSE, {0} };
