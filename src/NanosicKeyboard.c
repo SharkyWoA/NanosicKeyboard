@@ -916,7 +916,7 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
 
     /* Subscribe to interrupt-driven Hall state notifications from WinQcomSensors (ZERO polling) */
     {
-        static const WCHAR cb_name[] = L"\\Callback\\WinShengHallState";
+        static const WCHAR cb_name[] = L"\\Callback\\ShengHallState";
         UNICODE_STRING u;
         OBJECT_ATTRIBUTES oa;
         RtlInitUnicodeString(&u, cb_name);

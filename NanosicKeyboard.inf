@@ -3,15 +3,15 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ManufacturerName%
-DriverVer=01/01/2024,1.0.9.0
-CatalogFile = WinNanosicKeyboard.cat
+DriverVer   = 11/29/2026,2.0.0.0
+CatalogFile = NanosicKeyboard.cat
 PnpLockdown = 1
 
 [SourceDisksNames]
 1 = %ManufacturerName%
 
 [SourceDisksFiles]
-WinNanosicKeyboard.sys = 1
+NanosicKeyboard.sys = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
@@ -20,24 +20,24 @@ DefaultDestDir = 13
 %ManufacturerName% = Standard,NTARM64
 
 [Standard.NTARM64]
-%DeviceDesc% = WinNanosicKeyboard_Inst, ACPI\NANO8030
+%DeviceDesc% = NanosicKeyboard_Inst, ACPI\NANO8030
 
-[WinNanosicKeyboard_Inst.NT]
-CopyFiles = WinNanosicKeyboard_Copy
+[NanosicKeyboard_Inst.NT]
+CopyFiles = NanosicKeyboard_Copy
 
-[WinNanosicKeyboard_Copy]
-WinNanosicKeyboard.sys
+[NanosicKeyboard_Copy]
+NanosicKeyboard.sys
 
-[WinNanosicKeyboard_Inst.NT.Services]
-AddService = WinNanosicKeyboard, 0x00000002, WinNanosicKeyboard_Service
+[NanosicKeyboard_Inst.NT.Services]
+AddService = NanosicKeyboard, 0x00000002, NanosicKeyboard_Service
 
-[WinNanosicKeyboard_Service]
+[NanosicKeyboard_Service]
 DisplayName    = %DeviceDesc%
 ServiceType    = 1
 StartType      = 3
 ErrorControl   = 1
-ServiceBinary  = %13%\WinNanosicKeyboard.sys
+ServiceBinary  = %13%\NanosicKeyboard.sys
 
 [Strings]
-ManufacturerName = "WinSheng"
+ManufacturerName = "Sheng"
 DeviceDesc       = "Nanosic WN8030 Magnetic Keyboard & Touchpad"
