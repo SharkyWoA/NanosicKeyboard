@@ -34,6 +34,70 @@ int geni_i2c_prepare(GeniI2c *g, const GeniIo *io, uint8_t address, uint32_t *co
     return 0;
 }
 
+void geni_i2c_recover(GeniI2c *g, void (*delay_us)(unsigned))
+{
+    if (!g || !g->io.read || !g->io.write) return;
+    const uint8_t was_hold = g->hold;
+    wr(g, GENI_TX_WATERMARK, 0);
+
+    /* Mainline i2c-qcom-geni.c: if a master command is still active or TX FIFO holds
+     * unsent bytes from a NACKed multi-word write, CANCEL then ABORT to flush the engine. */
+    if ((rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) ||
+        GENI_TX_FIFO_WORDS(rd(g, GENI_TX_FIFO_STATUS)) != 0u) {
+        wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_CANCEL);
+        for (unsigned i = 0; i < 2000u; ++i) {
+            const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
+            if (st) wr(g, GENI_M_IRQ_CLEAR, st);
+            if ((st & GENI_M_CMD_CANCEL) || !(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE))
+                break;
+            if (delay_us) delay_us(5u);
+        }
+        if ((rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) ||
+            GENI_TX_FIFO_WORDS(rd(g, GENI_TX_FIFO_STATUS)) != 0u) {
+            wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
+            for (unsigned i = 0; i < 2000u; ++i) {
+                const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
+                if (st) wr(g, GENI_M_IRQ_CLEAR, st);
+                if ((st & GENI_M_CMD_ABORT) || !(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE))
+                    break;
+                if (delay_us) delay_us(5u);
+            }
+        }
+    }
+
+    wr(g, GENI_M_IRQ_CLEAR, 0xffffffffu);
+    for (unsigned lim = 0; lim < 64u; ++lim) {
+        if (!GENI_RX_FIFO_WORDS(rd(g, GENI_RX_FIFO_STATUS))) break;
+        (void)rd(g, GENI_RX_FIFO);
+    }
+
+    /* Release I2C bus if the aborted command held STOP_STRETCH (clock stretched low). */
+    if (was_hold && !(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE)) {
+        wr(g, GENI_M_CMD0, (GENI_OP_STOP_ON_BUS << 27));
+        for (unsigned i = 0; i < 1000u; ++i) {
+            const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
+            if (st) wr(g, GENI_M_IRQ_CLEAR, st);
+            if (st & (GENI_M_CMD_DONE | GENI_M_ERRORS | GENI_M_CMD_CANCEL | GENI_M_CMD_ABORT))
+                break;
+            if (delay_us) delay_us(5u);
+        }
+        if (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) {
+            wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
+            for (unsigned i = 0; i < 1000u && (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE); ++i) {
+                if (delay_us) delay_us(5u);
+            }
+        }
+        wr(g, GENI_M_IRQ_CLEAR, 0xffffffffu);
+    }
+
+    wr(g, GENI_M_IRQ_EN, GENI_M_IRQ_WANTED);
+    wr(g, GENI_SE_IRQ_EN, rd(g, GENI_SE_IRQ_EN) | GENI_SE_M_IRQ_EN);
+    g->phase = GeniIdle;
+    g->hold = 0;
+    g->tx_buffer = 0;
+    g->rx_buffer = 0;
+}
+
 /* Starts one write command of length bytes (at most 8); the data goes in when the engine asks for it (TX watermark). */
 static void write_command(GeniI2c *g, const uint8_t *bytes, uint32_t length, int hold)
 {
