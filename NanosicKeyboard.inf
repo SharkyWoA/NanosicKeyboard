@@ -3,7 +3,7 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ManufacturerName%
-DriverVer   = 12/01/2026,2.2.0.0
+DriverVer   = 12/03/2026,2.5.1.0
 CatalogFile = NanosicKeyboard.cat
 PnpLockdown = 1
 
@@ -24,6 +24,14 @@ DefaultDestDir = 13
 
 [NanosicKeyboard_Inst.NT]
 CopyFiles = NanosicKeyboard_Copy
+
+[NanosicKeyboard_Inst.NT.HW]
+AddReg = NanosicKeyboard_HW_AddReg
+
+[NanosicKeyboard_HW_AddReg]
+; Prevent HIDClass idle D3 from silencing WN8012 POGO keyboard power keepalive
+HKR,,"EnhancedPowerManagementEnabled",0x00010001,0
+HKR,,"SelectiveSuspendEnabled",0x00010001,0
 
 [NanosicKeyboard_Copy]
 NanosicKeyboard.sys

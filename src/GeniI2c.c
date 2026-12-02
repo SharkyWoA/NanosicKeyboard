@@ -250,9 +250,11 @@ int geni_i2c_event(GeniI2c *g, uint32_t status)
     if (g->phase == GeniWriteDone) {
         if (!g->reading) return finish(g, GeniOk, 0);
         if (g->rx_buffer) {
-            const uint32_t mark = g->rx_fifo_words > 1 ? g->rx_fifo_words - 1 : 1;
+            /* Mainline i2c-qcom-geni.c: leave 2-word RFR clock-stretch headroom before 68-byte overflow */
+            const uint32_t rfr = g->rx_fifo_words > 2 ? g->rx_fifo_words - 2 : 1;
+            const uint32_t mark = rfr > 1 ? rfr - 1 : 1;
             wr(g, GENI_RX_WATERMARK, mark);
-            wr(g, GENI_RX_RFR_WATERMARK, g->rx_fifo_words);
+            wr(g, GENI_RX_RFR_WATERMARK, rfr);
             wr(g, GENI_M_IRQ_EN, GENI_M_IRQ_WANTED | GENI_M_RX_WATERMARK | GENI_M_RX_LAST);
             wr(g, GENI_RX_LEN, g->rx_total);
         } else wr(g, GENI_RX_LEN, g->rx_length);
