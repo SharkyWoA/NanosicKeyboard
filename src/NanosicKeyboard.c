@@ -269,6 +269,7 @@ static const HID_DESCRIPTOR g_NanosicHidDesc = {
 typedef struct _NANOSIC_EXT {
     volatile void *gcc_va;
     volatile void *tlmm_va;
+    volatile void *gicd_va;
     volatile void *i2c_va;
     GeniI2c        bus;
     PKINTERRUPT    irq_obj;
@@ -293,6 +294,9 @@ typedef struct _NANOSIC_EXT {
     volatile ULONG keepalive_count;
     volatile ULONG unstuck_count;
     volatile ULONG recover_count;
+    volatile ULONG stray_isr_count;
+    volatile ULONG gic_heal_count;
+    volatile uint32_t last_stray_pin;
     ULONG          last_ka_irq_count;
     ULONG          ka_log_count;
     ULONG          unstuck_log_count;
@@ -645,6 +649,20 @@ static void nanosic_log_state(NANOSIC_EXT *ext, const char *tag) {
         nanosic_append_str(line, &pos, sizeof(line), " istat=");
         nanosic_append_u32(line, &pos, sizeof(line), sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ) ? 1U : 0U);
     }
+    if (ext->gicd_va) {
+        uint32_t gen = 0U, gp = 0U, ga = 0U;
+        (void)sm8550_gic_spi_state(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gen, &gp, &ga);
+        nanosic_append_str(line, &pos, sizeof(line), " gic=");
+        nanosic_append_u32(line, &pos, sizeof(line), gen);
+        nanosic_append_str(line, &pos, sizeof(line), "/");
+        nanosic_append_u32(line, &pos, sizeof(line), gp);
+        nanosic_append_str(line, &pos, sizeof(line), "/");
+        nanosic_append_u32(line, &pos, sizeof(line), ga);
+        nanosic_append_str(line, &pos, sizeof(line), " gh=");
+        nanosic_append_u32(line, &pos, sizeof(line), __atomic_load_n(&ext->gic_heal_count, __ATOMIC_RELAXED));
+        nanosic_append_str(line, &pos, sizeof(line), " str=");
+        nanosic_append_u32(line, &pos, sizeof(line), __atomic_load_n(&ext->stray_isr_count, __ATOMIC_RELAXED));
+    }
     nanosic_append_str(line, &pos, sizeof(line), "\r\n");
     line[pos] = 0;
     ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", line);
@@ -851,17 +869,35 @@ static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext) {
 
 static BOOLEAN nanosic_ensure_irq_armed(NANOSIC_EXT *ext, const char *tag) {
     if (!ext->tlmm_va) return FALSE;
+    BOOLEAN changed = FALSE;
     uint32_t icfg = mmio_read32(ext->tlmm_va, TLMM_GPIO_INTR_CFG(SHENG_GPIO_KBD_IRQ));
     if ((icfg & 0xFFU) != 0x77U) {
         (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_KBD_IRQ, 1, TRUE);
-        if (tag && ext->unstuck_log_count < 16U) {
-            ext->unstuck_log_count++;
-            nanosic_log_state(ext, tag);
-        }
-        return TRUE;
+        changed = TRUE;
     }
-    return FALSE;
+    if (ext->gicd_va && ext->irq_obj && !__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE)) {
+        uint32_t gen = 1U;
+        if (sm8550_gic_spi_state(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gen, NULL, NULL) && gen == 0U) {
+            uint32_t spin = 0xFFFFFFFFU, scfg = 0U;
+            uint32_t scnt = sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, &spin, &scfg);
+            if (scnt > 0U && spin < 211U)
+                __atomic_store_n(&ext->last_stray_pin, spin, __ATOMIC_RELAXED);
+            sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
+            sm8550_gic_spi_reenable(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY);
+            __atomic_fetch_add(&ext->gic_heal_count, 1U, __ATOMIC_RELAXED);
+            if (ext->unstuck_log_count < 24U) {
+                ext->unstuck_log_count++;
+                nanosic_log_state(ext, "Gic240Heal");
+            }
+            return TRUE;
+        }
+    }
+    if (changed && tag && ext->unstuck_log_count < 24U) {
+        ext->unstuck_log_count++;
+        nanosic_log_state(ext, tag);
+    }
+    return changed;
 }
 
 static VOID NanosicIrqWork(PDEVICE_OBJECT Dev, PVOID Context) {
@@ -892,13 +928,25 @@ static VOID NanosicIrqWork(PDEVICE_OBJECT Dev, PVOID Context) {
             (void)nanosic_recover_mcu(ext, "SyncRecover", FALSE);
         } else {
             ext->consec_i2c_err = 0U;
-            /* If GPIO 62 is currently low or latched, drain pending frames right away */
-            if (ext->tlmm_va &&
-                (!sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ) ||
-                 sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ))) {
-                sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
-                for (ULONG d = 0; d < 4U; ++d) {
-                    if (!NanosicReadFrame(ext)) break;
+            /* If GPIO 62 is currently low or stuck latched (verify ISR did not clear it over 2ms),
+             * drain pending frames without racing against a live NanosicIsr! */
+            if (ext->tlmm_va) {
+                BOOLEAN g62_low = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
+                BOOLEAN latched = sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
+                if (latched) {
+                    ULONG before_irq = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
+                    ws_sleep_ms(2);
+                    latched = sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ) &&
+                              (__atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED) == before_irq);
+                    if (latched) {
+                        (void)nanosic_ensure_irq_armed(ext, "SyncGicHeal");
+                        sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
+                    }
+                }
+                if (g62_low || latched) {
+                    for (ULONG d = 0; d < 4U; ++d) {
+                        if (!NanosicReadFrame(ext)) break;
+                    }
                 }
             }
         }
@@ -929,21 +977,30 @@ static VOID NanosicIrqWork(PDEVICE_OBJECT Dev, PVOID Context) {
     }
     if ((events & NANOSIC_EVENT_WATCHDOG) &&
         !__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE)) {
-        /* 4-second zero-overhead self-heal: guard TLMM IRQ config, stuck latched status, and stuck-low g62 */
+        /* 2-second zero-overhead self-heal: guard GIC240, TLMM IRQ config, stuck latched status, and stuck-low g62 */
         (void)nanosic_ensure_irq_armed(ext, "RearmG62");
         if (ext->tlmm_va) {
             BOOLEAN latched = sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
             BOOLEAN g62_low = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
+            if (latched) {
+                ULONG before_irq = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
+                ws_sleep_ms(2);
+                latched = sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ) &&
+                          (__atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED) == before_irq);
+            }
             if (latched || g62_low) {
                 (void)nanosic_vote_qup2_clocks(ext);
-                sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
+                if (latched) {
+                    (void)nanosic_ensure_irq_armed(ext, "WdGicHeal");
+                    sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
+                }
                 ULONG drained = 0U;
                 for (ULONG d = 0; d < 4U; ++d) {
                     if (!NanosicReadFrame(ext)) break;
                     drained++;
                 }
                 __atomic_fetch_add(&ext->unstuck_count, 1U, __ATOMIC_RELAXED);
-                if (ext->unstuck_log_count < 16U) {
+                if (ext->unstuck_log_count < 24U) {
                     ext->unstuck_log_count++;
                     nanosic_log_state(ext, latched ? "UnstuckLatched" : "UnstuckG62Low");
                 }
@@ -977,10 +1034,8 @@ static VOID NanosicIrqWork(PDEVICE_OBJECT Dev, PVOID Context) {
                             if (!NanosicReadFrame(ext)) break;
                         }
                         __atomic_fetch_add(&ext->unstuck_count, 1U, __ATOMIC_RELAXED);
-                        if (ext->tlmm_va) {
-                            sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_KBD_IRQ, 1, TRUE);
-                        }
-                        if (ext->unstuck_log_count < 16U) {
+                        (void)nanosic_ensure_irq_armed(ext, NULL);
+                        if (ext->unstuck_log_count < 24U) {
                             ext->unstuck_log_count++;
                             nanosic_log_state(ext, "KaDrained");
                         }
@@ -1059,7 +1114,7 @@ static VOID NTAPI NanosicAuthThread(PVOID Context) {
 static VOID NTAPI NanosicKeepaliveThread(PVOID Context) {
     NANOSIC_EXT *ext = (NANOSIC_EXT *)Context;
     LARGE_INTEGER interval;
-    interval.QuadPart = -40000000LL; /* 4,000 ms watchdog tick; 3 ticks = 12,000 ms mainline keepalive */
+    interval.QuadPart = -20000000LL; /* 2,000 ms watchdog tick; 6 ticks = 12,000 ms mainline keepalive */
     ULONG tick = 0U;
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
         NTSTATUS wt = KeWaitForSingleObject(&ext->stop_ev, Executive, KernelMode, FALSE, &interval);
@@ -1071,7 +1126,7 @@ static VOID NTAPI NanosicKeepaliveThread(PVOID Context) {
             continue;
         tick++;
         ULONG ev = NANOSIC_EVENT_WATCHDOG;
-        if ((tick % 3U) == 0U)
+        if ((tick % 6U) == 0U)
             ev |= NANOSIC_EVENT_KEEPALIVE;
         __atomic_fetch_or(&ext->work_events, ev, __ATOMIC_SEQ_CST);
         KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
@@ -1118,8 +1173,17 @@ static BOOLEAN NanosicIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
     (void)Interrupt;
     PDEVICE_OBJECT dev = (PDEVICE_OBJECT)ServiceContext;
     NANOSIC_EXT *ext = get_ext(dev);
-    if (!sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ))
+    if (!sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ)) {
+        uint32_t pin = 0xFFFFFFFFU, cfg = 0U, cnt = 0U;
+        if (sm8550_tlmm_isr_defend_stray(ext->tlmm_va, &pin, &cfg, &cnt)) {
+            if (cnt > 0U) {
+                __atomic_fetch_add(&ext->stray_isr_count, cnt, __ATOMIC_RELAXED);
+                __atomic_store_n(&ext->last_stray_pin, pin, __ATOMIC_RELAXED);
+            }
+            return TRUE;
+        }
         return FALSE;
+    }
     sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
     __atomic_fetch_add(&ext->irq_count, 1U, __ATOMIC_RELAXED);
     __atomic_fetch_add(&ext->pending_irqs, 1U, __ATOMIC_SEQ_CST);
@@ -1399,6 +1463,8 @@ static NTSTATUS nanosic_load_firmware(NANOSIC_EXT *ext) {
 static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT *ext) {
     ext->gcc_va = nanosic_map(SM8550_PA_GCC, 0x60000U);
     ext->tlmm_va = nanosic_map(SM8550_PA_TLMM, SM8550_SZ_TLMM);
+    ext->gicd_va = nanosic_map(SM8550_PA_GICD, SM8550_SZ_GICD);
+    ext->last_stray_pin = 0xFFFFFFFFU;
     if (!ext->tlmm_va || !nanosic_vote_qup2_clocks(ext))
         return STATUS_DEVICE_NOT_READY;
 
@@ -1435,7 +1501,7 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
     BOOLEAN pwr_ok = nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
     ws_sleep_ms(10);
     nanosic_apply_input_state(ext);
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.5.1.0: OK MiAuth(QTEE+StorportRPMB)+edge_cnt+4s_selfheal+qup_revote\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.5.2.0: OK MiAuth(QTEE+retry)+isr_stray_defend+gic240_selfheal+2s_wd\r\n");
 
     ext->keyboard_attached = pwr_ok;
     ext->auth_epoch = 1U;
@@ -1553,6 +1619,7 @@ static VOID NanosicStop(NANOSIC_EXT *ext) {
         IoFreeWorkItem(ext->work_item);
         ext->work_item = NULL;
     }
+    if (ext->gicd_va) { MmUnmapIoSpace((PVOID)ext->gicd_va, SM8550_SZ_GICD); ext->gicd_va = NULL; }
     if (ext->tlmm_va) { MmUnmapIoSpace((PVOID)ext->tlmm_va, SM8550_SZ_TLMM); ext->tlmm_va = NULL; }
     if (ext->i2c_va)  { MmUnmapIoSpace((PVOID)ext->i2c_va, SM8550_QUP_SE_STRIDE); ext->i2c_va = NULL; }
     if (ext->gcc_va)  { MmUnmapIoSpace((PVOID)ext->gcc_va, 0x60000U); ext->gcc_va = NULL; }

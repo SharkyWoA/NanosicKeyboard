@@ -794,6 +794,23 @@ static BOOLEAN ensure_ready(void) {
     return TRUE;
 }
 
+static void reset_qtee_session_locked(void) {
+    if (g_auth.in_buf.va && g_auth.out_buf.va) {
+        uint32_t objs[4] = { g_auth.app_controller, g_auth.app_loader, g_auth.reg_cbo, g_auth.client_env };
+        for (unsigned i = 0; i < 4U; ++i) {
+            if (objs[i]) {
+                (void)qtee_invoke(objs[i], QTEE_OP_RELEASE, NULL, 0, NULL, 0, NULL, NULL, 0, NULL, 0, NULL);
+            }
+        }
+    }
+    g_auth.app_controller = 0;
+    g_auth.app_loader = 0;
+    g_auth.reg_cbo = 0;
+    g_auth.client_env = 0;
+    g_auth.rpmb_registered = FALSE;
+    g_auth.ready = FALSE;
+}
+
 int qcom_devauth_offline_token(const uint8_t uid[16],
                                const uint8_t challenge[16],
                                uint8_t token[16]) {
@@ -802,7 +819,10 @@ int qcom_devauth_offline_token(const uint8_t uid[16],
         ws_sleep_ms(5);
 
     int rc = -1;
-    if (ensure_ready()) {
+    for (unsigned attempt = 0; attempt < 2U; ++attempt) {
+        if (!ensure_ready())
+            break;
+
         uint8_t req[QTEE_DEVAUTH_REQ_BYTES];
         uint8_t rsp_in[QTEE_DEVAUTH_REQ_BYTES];
         uint8_t req_out[QTEE_DEVAUTH_REQ_BYTES];
@@ -870,6 +890,15 @@ int qcom_devauth_offline_token(const uint8_t uid[16],
         ws_append_u64(line, sizeof(line), &pos, tok_nz ? 1U : 0U, 0);
         ws_append_str(line, sizeof(line), &pos, "\r\n");
         ws_log_write(DEVAUTH_LOG_PATH, line);
+
+        if (rc == 0)
+            break;
+        /* Stale QTEE TA session after D3/reload (e.g. qres=0xFFFFFFA4): reopen cleanly and retry once */
+        if (attempt == 0U && rc == -3) {
+            reset_qtee_session_locked();
+            continue;
+        }
+        break;
     }
 
     __atomic_store_n(&g_auth.busy, 0, __ATOMIC_RELEASE);
