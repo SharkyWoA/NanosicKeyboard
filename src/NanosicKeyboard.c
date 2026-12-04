@@ -297,6 +297,7 @@ typedef struct _NANOSIC_EXT {
     volatile ULONG stray_isr_count;
     volatile ULONG gic_heal_count;
     volatile uint32_t last_stray_pin;
+    uint32_t       saved_gic_prio;
     ULONG          last_ka_irq_count;
     ULONG          ka_log_count;
     ULONG          unstuck_log_count;
@@ -650,14 +651,22 @@ static void nanosic_log_state(NANOSIC_EXT *ext, const char *tag) {
         nanosic_append_u32(line, &pos, sizeof(line), sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ) ? 1U : 0U);
     }
     if (ext->gicd_va) {
-        uint32_t gen = 0U, gp = 0U, ga = 0U;
-        (void)sm8550_gic_spi_state(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gen, &gp, &ga);
+        SM8550_GIC_SPI_INFO gi;
+        (void)sm8550_gic_spi_info(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gi);
         nanosic_append_str(line, &pos, sizeof(line), " gic=");
-        nanosic_append_u32(line, &pos, sizeof(line), gen);
+        nanosic_append_u32(line, &pos, sizeof(line), gi.en);
         nanosic_append_str(line, &pos, sizeof(line), "/");
-        nanosic_append_u32(line, &pos, sizeof(line), gp);
+        nanosic_append_u32(line, &pos, sizeof(line), gi.pend);
         nanosic_append_str(line, &pos, sizeof(line), "/");
-        nanosic_append_u32(line, &pos, sizeof(line), ga);
+        nanosic_append_u32(line, &pos, sizeof(line), gi.act);
+        nanosic_append_str(line, &pos, sizeof(line), " pr=");
+        nanosic_append_hex32(line, &pos, sizeof(line), gi.prio);
+        nanosic_append_str(line, &pos, sizeof(line), " gr=");
+        nanosic_append_u32(line, &pos, sizeof(line), gi.grp);
+        nanosic_append_str(line, &pos, sizeof(line), " cf=");
+        nanosic_append_u32(line, &pos, sizeof(line), gi.cfg);
+        nanosic_append_str(line, &pos, sizeof(line), " rt=");
+        nanosic_append_hex32(line, &pos, sizeof(line), (uint32_t)(gi.irouter & 0xFFFFFFFFULL));
         nanosic_append_str(line, &pos, sizeof(line), " gh=");
         nanosic_append_u32(line, &pos, sizeof(line), __atomic_load_n(&ext->gic_heal_count, __ATOMIC_RELAXED));
         nanosic_append_str(line, &pos, sizeof(line), " str=");
@@ -877,20 +886,39 @@ static BOOLEAN nanosic_ensure_irq_armed(NANOSIC_EXT *ext, const char *tag) {
         changed = TRUE;
     }
     if (ext->gicd_va && ext->irq_obj && !__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE)) {
-        uint32_t gen = 1U;
-        if (sm8550_gic_spi_state(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gen, NULL, NULL) && gen == 0U) {
-            uint32_t spin = 0xFFFFFFFFU, scfg = 0U;
-            uint32_t scnt = sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, &spin, &scfg);
-            if (scnt > 0U && spin < 211U)
-                __atomic_store_n(&ext->last_stray_pin, spin, __ATOMIC_RELAXED);
-            sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
-            sm8550_gic_spi_reenable(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY);
-            __atomic_fetch_add(&ext->gic_heal_count, 1U, __ATOMIC_RELAXED);
-            if (ext->unstuck_log_count < 24U) {
-                ext->unstuck_log_count++;
-                nanosic_log_state(ext, "Gic240Heal");
+        SM8550_GIC_SPI_INFO gi;
+        if (sm8550_gic_spi_info(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gi)) {
+            if (ext->saved_gic_prio == 0U && gi.en == 1U && gi.prio > 0U && gi.prio < 0xF0U)
+                ext->saved_gic_prio = gi.prio;
+            BOOLEAN need_heal = (gi.en == 0U);
+            if (!need_heal && gi.en == 1U && gi.pend == 1U && gi.act == 0U) {
+                ULONG before_irq = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
+                ws_sleep_ms(2);
+                SM8550_GIC_SPI_INFO gi2;
+                if (sm8550_gic_spi_info(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gi2) &&
+                    gi2.en == 1U && gi2.pend == 1U && gi2.act == 0U &&
+                    __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED) == before_irq) {
+                    need_heal = TRUE;
+                }
             }
-            return TRUE;
+            if (need_heal) {
+                if (ext->unstuck_log_count < 32U) {
+                    ext->unstuck_log_count++;
+                    nanosic_log_state(ext, "Gic240PreHeal");
+                }
+                uint32_t spin = 0xFFFFFFFFU, scfg = 0U;
+                uint32_t scnt = sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, &spin, &scfg);
+                if (scnt > 0U && spin < 211U)
+                    __atomic_store_n(&ext->last_stray_pin, spin, __ATOMIC_RELAXED);
+                sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
+                sm8550_gic_spi_heal_stuck(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, ext->saved_gic_prio);
+                __atomic_fetch_add(&ext->gic_heal_count, 1U, __ATOMIC_RELAXED);
+                if (ext->unstuck_log_count < 32U) {
+                    ext->unstuck_log_count++;
+                    nanosic_log_state(ext, "Gic240Heal");
+                }
+                return TRUE;
+            }
         }
     }
     if (changed && tag && ext->unstuck_log_count < 24U) {
@@ -1501,7 +1529,7 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
     BOOLEAN pwr_ok = nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
     ws_sleep_ms(10);
     nanosic_apply_input_state(ext);
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.5.2.0: OK MiAuth(QTEE+retry)+isr_stray_defend+gic240_selfheal+2s_wd\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.5.3.0: OK MiAuth(QTEE+retry)+isr_stray_defend+gic240_stuck_selfheal+2s_wd\r\n");
 
     ext->keyboard_attached = pwr_ok;
     ext->auth_epoch = 1U;
