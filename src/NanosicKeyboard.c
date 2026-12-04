@@ -893,7 +893,7 @@ static BOOLEAN nanosic_ensure_irq_armed(NANOSIC_EXT *ext, const char *tag) {
             BOOLEAN need_heal = (gi.en == 0U);
             if (!need_heal && gi.en == 1U && gi.pend == 1U && gi.act == 0U) {
                 ULONG before_irq = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
-                ws_sleep_ms(2);
+                ws_sleep_ms(25);
                 SM8550_GIC_SPI_INFO gi2;
                 if (sm8550_gic_spi_info(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gi2) &&
                     gi2.en == 1U && gi2.pend == 1U && gi2.act == 0U &&
