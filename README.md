@@ -1,5 +1,8 @@
 # NanosicKeyboard
 
+> [!CAUTION]
+> **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
+
 Nanosic WN8030 POGO magnetic keyboard, precision touchpad, and backlight KMDF/HID driver (`NanosicKeyboard.inf`, v2.5.3.0) for Windows 11 ARM64 on Xiaomi Pad 6S Pro (`sheng`).
 
 ## Contents
