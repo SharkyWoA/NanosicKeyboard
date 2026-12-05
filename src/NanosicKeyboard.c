@@ -311,6 +311,9 @@ typedef struct _NANOSIC_EXT {
     volatile LONG  input_enabled;         /* Linux hid-nanosic-wn8030: !lid_closed && !tablet_mode */
     PCALLBACK_OBJECT hall_cb_obj;
     PVOID          hall_cb_reg;
+    PCALLBACK_OBJECT kbd_pub_cb;          /* \\Callback\\WinShengKbdPlugin -> QcomAudio XM_BATT_KEYBOARD_PLUGIN */
+    PCALLBACK_OBJECT kbd_req_cb;          /* \\Callback\\WinShengKbdReq resync query from QcomAudio */
+    PVOID          kbd_req_reg;
     volatile uint8_t input_mode;          /* 0 = Mouse (0x1A), 3 = Windows PTP (0x19) */
     volatile uint8_t selective_reporting; /* bit 0 = surface, bit 1 = button */
     struct wn8030_pointer pointer;
@@ -583,6 +586,21 @@ static VOID NanosicHallCallback(PVOID CallbackContext, PVOID Argument1, PVOID Ar
     KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
 }
 
+static VOID nanosic_notify_kbd_plugin(NANOSIC_EXT *ext) {
+    if (!ext || !ext->kbd_pub_cb) return;
+    BOOLEAN att = ext->keyboard_attached;
+    ExNotifyCallback(ext->kbd_pub_cb, (PVOID)(uintptr_t)(att ? 1U : 0U), NULL);
+}
+
+static VOID NanosicKbdReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    (void)Argument1;
+    (void)Argument2;
+    NANOSIC_EXT *ext = (NANOSIC_EXT *)CallbackContext;
+    if (!ext || !__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE))
+        return;
+    nanosic_notify_kbd_plugin(ext);
+}
+
 static BOOLEAN nanosic_vote_qup2_clocks(NANOSIC_EXT *ext);
 static BOOLEAN nanosic_init_i2c_regs(NANOSIC_EXT *ext);
 static BOOLEAN nanosic_setup_rails(void);
@@ -771,17 +789,26 @@ static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext) {
     int kind = wn8030_parse(buf, &f);
     switch (kind) {
     case Wn8030Keyboard:
-        ext->keyboard_attached = TRUE;
+        if (!ext->keyboard_attached) {
+            ext->keyboard_attached = TRUE;
+            nanosic_notify_kbd_plugin(ext);
+        }
         __atomic_fetch_add(&ext->kbd_frames, 1U, __ATOMIC_RELAXED);
         if (enabled) (void)nanosic_complete_hid_report(ext, f.report, f.length);
         break;
     case Wn8030Consumer:
-        ext->keyboard_attached = TRUE;
+        if (!ext->keyboard_attached) {
+            ext->keyboard_attached = TRUE;
+            nanosic_notify_kbd_plugin(ext);
+        }
         __atomic_fetch_add(&ext->kbd_frames, 1U, __ATOMIC_RELAXED);
         if (enabled) (void)nanosic_complete_hid_report(ext, f.report, f.length);
         break;
     case Wn8030Touchpad:
-        ext->keyboard_attached = TRUE;
+        if (!ext->keyboard_attached) {
+            ext->keyboard_attached = TRUE;
+            nanosic_notify_kbd_plugin(ext);
+        }
         if (enabled) nanosic_emit_touchpad(ext, f.report);
         break;
     case Wn8030Attach:
@@ -792,7 +819,8 @@ static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext) {
             __atomic_store_n(&ext->capslock_on, FALSE, __ATOMIC_RELAXED);
             nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
             nanosic_apply_input_state(ext);
-            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "Attach: kbd_pwr+sync_hall_state\r\n");
+            nanosic_notify_kbd_plugin(ext);
+            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "Attach: kbd_pwr+sync_hall_state+notify_adsp\r\n");
         } else if (f.attached == 0 && ext->keyboard_attached) {
             ext->keyboard_attached = FALSE;
             ext->auth_uid_valid = FALSE;
@@ -800,7 +828,8 @@ static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext) {
             if (!ext->auth_epoch) ext->auth_epoch = 1U;
             __atomic_store_n(&ext->auth_token_ready, 0U, __ATOMIC_RELEASE);
             nanosic_release_all_inputs(ext);
-            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "Detach: pogo_released\r\n");
+            nanosic_notify_kbd_plugin(ext);
+            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "Detach: pogo_released+notify_adsp\r\n");
         }
         break;
     case Wn8030AuthRequest:
@@ -1529,7 +1558,7 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
     BOOLEAN pwr_ok = nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
     ws_sleep_ms(10);
     nanosic_apply_input_state(ext);
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.5.3.0: OK MiAuth(QTEE+retry)+isr_stray_defend+gic240_stuck_selfheal+2s_wd\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.5.4.0: OK KbdPluginIPC+MiAuth(QTEE+retry)+isr_stray_defend+gic240_stuck_selfheal+2s_wd\r\n");
 
     ext->keyboard_attached = pwr_ok;
     ext->auth_epoch = 1U;
@@ -1556,6 +1585,23 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
         InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
         if (NT_SUCCESS(ExCreateCallback(&ext->hall_cb_obj, &oa, TRUE, TRUE)) && ext->hall_cb_obj) {
             ext->hall_cb_reg = ExRegisterCallback(ext->hall_cb_obj, NanosicHallCallback, ext);
+        }
+    }
+
+    /* Publish POGO keyboard attach/detach to QcomAudio -> ADSP XM_BATT_KEYBOARD_PLUGIN (0xe4) */
+    {
+        static const WCHAR pub_name[] = L"\\Callback\\WinShengKbdPlugin";
+        static const WCHAR req_name[] = L"\\Callback\\WinShengKbdReq";
+        UNICODE_STRING uPub, uReq;
+        OBJECT_ATTRIBUTES oaPub, oaReq;
+        RtlInitUnicodeString(&uPub, pub_name);
+        InitializeObjectAttributes(&oaPub, &uPub, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        (void)ExCreateCallback(&ext->kbd_pub_cb, &oaPub, TRUE, TRUE);
+
+        RtlInitUnicodeString(&uReq, req_name);
+        InitializeObjectAttributes(&oaReq, &uReq, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&ext->kbd_req_cb, &oaReq, TRUE, TRUE)) && ext->kbd_req_cb) {
+            ext->kbd_req_reg = ExRegisterCallback(ext->kbd_req_cb, NanosicKbdReqCb, ext);
         }
     }
 
@@ -1599,6 +1645,8 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
             (void)ObReferenceObjectByHandle(ath, 0x001FFFFFUL, NULL, KernelMode, &ext->auth_thread, NULL);
             ZwClose(ath);
         }
+        /* Immediately publish initial keyboard attach state to QcomAudio */
+        nanosic_notify_kbd_plugin(ext);
         /* Immediately drain any attach/auth frame that arrived during the 50 ms MCU boot window */
         __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_SYNC, __ATOMIC_SEQ_CST);
         KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
@@ -1609,6 +1657,18 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
 static VOID NanosicStop(NANOSIC_EXT *ext) {
     __atomic_store_n(&ext->stopping, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&ext->started, 0, __ATOMIC_RELEASE);
+    if (ext->kbd_req_reg) {
+        ExUnregisterCallback(ext->kbd_req_reg);
+        ext->kbd_req_reg = NULL;
+    }
+    if (ext->kbd_req_cb) {
+        ObDereferenceObject(ext->kbd_req_cb);
+        ext->kbd_req_cb = NULL;
+    }
+    if (ext->kbd_pub_cb) {
+        ObDereferenceObject(ext->kbd_pub_cb);
+        ext->kbd_pub_cb = NULL;
+    }
     if (ext->lpe_reg) {
         PoUnregisterPowerSettingCallback(ext->lpe_reg);
         ext->lpe_reg = NULL;
