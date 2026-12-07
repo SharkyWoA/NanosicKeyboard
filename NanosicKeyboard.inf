@@ -3,7 +3,7 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ManufacturerName%
-DriverVer   = 12/06/2026,2.5.4.0
+DriverVer   = 12/08/2026,2.6.3.0
 CatalogFile = NanosicKeyboard.cat
 PnpLockdown = 1
 
@@ -11,7 +11,8 @@ PnpLockdown = 1
 1 = %ManufacturerName%
 
 [SourceDisksFiles]
-NanosicKeyboard.sys = 1
+NanosicKeyboard.sys    = 1
+NanosicKeyboardHid.sys = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
@@ -20,32 +21,58 @@ DefaultDestDir = 13
 %ManufacturerName% = Standard,NTARM64
 
 [Standard.NTARM64]
-%DeviceDesc% = NanosicKeyboard_Inst, ACPI\NANO8030
+%BusDeviceDesc% = NanosicKeyboard_Inst, ACPI\NANO8030
+%HidDeviceDesc% = NanosicKeyboardHid_Inst, NANO8030\HIDKBD
 
+; ---- Parent WDM Bus Controller (ACPI\NANO8030) ----
 [NanosicKeyboard_Inst.NT]
 CopyFiles = NanosicKeyboard_Copy
+AddReg    = NanosicKeyboard_Posture_AddReg
 
-[NanosicKeyboard_Inst.NT.HW]
-AddReg = NanosicKeyboard_HW_AddReg
-
-[NanosicKeyboard_HW_AddReg]
-; Prevent HIDClass idle D3 from silencing WN8012 POGO keyboard power keepalive
-HKR,,"EnhancedPowerManagementEnabled",0x00010001,0
-HKR,,"SelectiveSuspendEnabled",0x00010001,0
+[NanosicKeyboard_Posture_AddReg]
+; Enable Windows 11 22H2+ Convertible/Detachable Tablet Posture (overrides SMBIOS ChassisTypes=Unknown)
+HKLM,"SYSTEM\CurrentControlSet\Control\PriorityControl","ConvertibilityEnabled",0x00010001,1
 
 [NanosicKeyboard_Copy]
 NanosicKeyboard.sys
+NanosicKeyboardHid.sys
 
 [NanosicKeyboard_Inst.NT.Services]
 AddService = NanosicKeyboard, 0x00000002, NanosicKeyboard_Service
 
 [NanosicKeyboard_Service]
-DisplayName    = %DeviceDesc%
+DisplayName    = %BusDeviceDesc%
 ServiceType    = 1
 StartType      = 3
 ErrorControl   = 1
 ServiceBinary  = %13%\NanosicKeyboard.sys
 
+; ---- Dynamic Child HID Minidriver (NANO8030\HIDKBD) ----
+[NanosicKeyboardHid_Inst.NT]
+CopyFiles = NanosicKeyboardHid_Copy
+
+[NanosicKeyboardHid_Copy]
+NanosicKeyboardHid.sys
+
+[NanosicKeyboardHid_Inst.NT.HW]
+AddReg = NanosicKeyboardHid_HW_AddReg
+
+[NanosicKeyboardHid_HW_AddReg]
+; Prevent HIDClass idle D3 while magnetic keyboard is attached and open
+HKR,,"EnhancedPowerManagementEnabled",0x00010001,0
+HKR,,"SelectiveSuspendEnabled",0x00010001,0
+
+[NanosicKeyboardHid_Inst.NT.Services]
+AddService = NanosicKeyboardHid, 0x00000002, NanosicKeyboardHid_Service
+
+[NanosicKeyboardHid_Service]
+DisplayName    = %HidDeviceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\NanosicKeyboardHid.sys
+
 [Strings]
 ManufacturerName = "Sheng"
-DeviceDesc       = "Nanosic WN8030 Magnetic Keyboard & Touchpad"
+BusDeviceDesc    = "Nanosic WN8030 Magnetic Keyboard Controller"
+HidDeviceDesc    = "Nanosic WN8030 Magnetic Keyboard & Touchpad"

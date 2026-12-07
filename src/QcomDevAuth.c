@@ -320,7 +320,9 @@ static int rpmb_init_device(void) {
             ws_append_str(line, sizeof(line), &pos, " wc=");
             ws_append_u64(line, sizeof(line), &pos, wc, 0);
             ws_append_str(line, sizeof(line), &pos, "\r\n");
+#ifdef DEVAUTH_VERBOSE_LOG
             ws_log_write(DEVAUTH_LOG_PATH, line);
+#endif
             return 0;
         }
         last_cmd_st = st;
@@ -889,7 +891,9 @@ int qcom_devauth_offline_token(const uint8_t uid[16],
         ws_append_str(line, sizeof(line), &pos, " nz=");
         ws_append_u64(line, sizeof(line), &pos, tok_nz ? 1U : 0U, 0);
         ws_append_str(line, sizeof(line), &pos, "\r\n");
-        ws_log_write(DEVAUTH_LOG_PATH, line);
+        if (rc != 0) {
+            ws_log_write(DEVAUTH_LOG_PATH, line);
+        }
 
         if (rc == 0)
             break;
