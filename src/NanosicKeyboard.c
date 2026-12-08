@@ -112,6 +112,7 @@ typedef struct _NANOSIC_EXT {
     ULONG          active_hid_gen;        /* Protected by IoAcquireCancelSpinLock */
     KEVENT         bus_ev;                /* Wakes keepalive thread for 300 ms detach/fold debounce */
     volatile LONGLONG bus_debounce_deadline;
+    volatile LONGLONG boot_grace_deadline; /* 1000 ms post-boot POGO confirm window before declaring Tablet */
     LONGLONG       qpc_freq;
     volatile void *gcc_va;
     volatile void *tlmm_va;
@@ -494,12 +495,19 @@ static int8_t nanosic_read_slate_mode(void) {
     return (int8_t)info.data;
 }
 
-/* PNP0C60 (msgpiowin32.sys) toggles on any 1-byte write. Query Windows's reported
- * ConvertibleSlateMode first and send a single toggle only when the states differ. */
+/* PNP0C60 (msgpiowin32.sys) toggles on any 1-byte write. Always read Windows's live
+ * ConvertibleSlateMode first (cheap registry query, zero file/PnP handles when already
+ * in sync) and only open the PNP0C60 interface + send a single toggle when states differ. */
 static VOID nanosic_sync_slate_mode(NANOSIC_EXT *ext) {
     if (!ext || !ext->slate_pdo || !__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE))
         return;
-    if (!nanosic_slate_needs_sync(&ext->slate))
+    if (ext->slate.desired < 0)
+        return;
+
+    int8_t reported = nanosic_read_slate_mode();
+    LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
+    int act = nanosic_slate_decide(&ext->slate, reported, now, ext->qpc_freq);
+    if (act != NANOSIC_SLATE_ACT_TOGGLE)
         return;
 
     PWCHAR sym_list = NULL;
@@ -523,14 +531,6 @@ static VOID nanosic_sync_slate_mode(NANOSIC_EXT *ext) {
     if (!NT_SUCCESS(st) || !h)
         return;
 
-    int8_t reported = nanosic_read_slate_mode();
-    LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
-    int act = nanosic_slate_decide(&ext->slate, reported, now, ext->qpc_freq);
-    if (act != NANOSIC_SLATE_ACT_TOGGLE) {
-        ZwClose(h);
-        return;
-    }
-
     uint8_t toggle = 0U;
     st = ZwWriteFile(h, NULL, NULL, NULL, &iosb, &toggle, sizeof(toggle), NULL, NULL);
     ZwClose(h);
@@ -553,14 +553,18 @@ static VOID nanosic_sync_slate_mode(NANOSIC_EXT *ext) {
 }
 
 /* Reconciles dynamic child HID PDO presence AND PNP0C60 Laptop/Slate posture
- * with (pogo_confirmed && !tablet_mode). 0 ms on attach/unfold; 300 ms debounce on detach/fold-back. */
+ * with (pogo_confirmed && !tablet_mode). 0 ms on attach/unfold; 300 ms debounce on detach/fold-back;
+ * 1000 ms post-boot POGO confirm grace prevents spurious Laptop->Tablet->Laptop flashes at boot. */
 static VOID nanosic_update_child_state(NANOSIC_EXT *ext) {
     if (!ext || !__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE))
         return;
 
-    BOOLEAN want = ext->pogo_confirmed && (__atomic_load_n(&ext->tablet_mode, __ATOMIC_ACQUIRE) == 0);
+    BOOLEAN tab = (__atomic_load_n(&ext->tablet_mode, __ATOMIC_ACQUIRE) != 0);
+    BOOLEAN lid = (__atomic_load_n(&ext->lid_closed, __ATOMIC_ACQUIRE) != 0);
+    BOOLEAN want = ext->pogo_confirmed && !tab;
     if (want) {
         __atomic_store_n(&ext->bus_debounce_deadline, 0LL, __ATOMIC_RELEASE);
+        __atomic_store_n(&ext->boot_grace_deadline, 0LL, __ATOMIC_RELEASE);
         if (!ext->child_present || ext->child_recreate_pending)
             nanosic_bus_set_child(ext, TRUE);
         ext->slate.desired = 1;
@@ -571,6 +575,15 @@ static VOID nanosic_update_child_state(NANOSIC_EXT *ext) {
             KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->bus_lock);
             ext->child_recreate_pending = FALSE;
             KeReleaseSpinLock(&ext->bus_lock, irql);
+            LONGLONG grace_dl = __atomic_load_n(&ext->boot_grace_deadline, __ATOMIC_ACQUIRE);
+            if (!tab && !lid && grace_dl > 0LL && ext->qpc_freq > 0LL) {
+                LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
+                if (now < grace_dl) {
+                    KeSetEvent(&ext->bus_ev, IO_NO_INCREMENT, FALSE);
+                    return;
+                }
+            }
+            __atomic_store_n(&ext->boot_grace_deadline, 0LL, __ATOMIC_RELEASE);
             ext->slate.desired = 0;
             nanosic_sync_slate_mode(ext);
             return;
@@ -579,6 +592,7 @@ static VOID nanosic_update_child_state(NANOSIC_EXT *ext) {
         LONGLONG deadline = __atomic_load_n(&ext->bus_debounce_deadline, __ATOMIC_ACQUIRE);
         if (ext->qpc_freq <= 0LL) {
             __atomic_store_n(&ext->bus_debounce_deadline, 0LL, __ATOMIC_RELEASE);
+            __atomic_store_n(&ext->boot_grace_deadline, 0LL, __ATOMIC_RELEASE);
             nanosic_bus_set_child(ext, FALSE);
             ext->slate.desired = 0;
             nanosic_sync_slate_mode(ext);
@@ -589,6 +603,7 @@ static VOID nanosic_update_child_state(NANOSIC_EXT *ext) {
             KeSetEvent(&ext->bus_ev, IO_NO_INCREMENT, FALSE);
         } else if (now >= deadline) {
             __atomic_store_n(&ext->bus_debounce_deadline, 0LL, __ATOMIC_RELEASE);
+            __atomic_store_n(&ext->boot_grace_deadline, 0LL, __ATOMIC_RELEASE);
             nanosic_bus_set_child(ext, FALSE);
             ext->slate.desired = 0;
             nanosic_sync_slate_mode(ext);
@@ -805,6 +820,10 @@ static void nanosic_log_state(NANOSIC_EXT *ext, const char *tag) {
     nanosic_append_u32(line, &pos, sizeof(line), ext->child_present ? 1U : 0U);
     nanosic_append_str(line, &pos, sizeof(line), " en=");
     nanosic_append_u32(line, &pos, sizeof(line), __atomic_load_n(&ext->input_enabled, __ATOMIC_RELAXED) ? 1U : 0U);
+    nanosic_append_str(line, &pos, sizeof(line), " sl=");
+    nanosic_append_u32(line, &pos, sizeof(line), ext->slate.desired >= 0 ? (uint32_t)ext->slate.desired : 9U);
+    nanosic_append_str(line, &pos, sizeof(line), "/");
+    nanosic_append_u32(line, &pos, sizeof(line), ext->slate.synced >= 0 ? (uint32_t)ext->slate.synced : 9U);
     nanosic_append_str(line, &pos, sizeof(line), " d3=");
     nanosic_append_u32(line, &pos, sizeof(line), __atomic_load_n(&ext->in_d3, __ATOMIC_RELAXED) ? 1U : 0U);
     nanosic_append_str(line, &pos, sizeof(line), " rq=");
@@ -1288,7 +1307,7 @@ static VOID NanosicIrqWork(PDEVICE_OBJECT Dev, PVOID Context) {
         }
         if (ext->slate.desired < 0)
             nanosic_update_child_state(ext);
-        else if (nanosic_slate_needs_sync(&ext->slate))
+        else
             nanosic_sync_slate_mode(ext);
     }
     if ((events & NANOSIC_EVENT_KEEPALIVE) &&
@@ -1422,6 +1441,12 @@ static VOID NTAPI NanosicKeepaliveThread(PVOID Context) {
                 if (rem_bus < 0LL) rem_bus = 0LL;
                 if (rem_bus < best) best = rem_bus;
             }
+            LONGLONG grace_dl = __atomic_load_n(&ext->boot_grace_deadline, __ATOMIC_ACQUIRE);
+            if (grace_dl > 0LL) {
+                LONGLONG rem_grace = grace_dl - now;
+                if (rem_grace < 0LL) rem_grace = 0LL;
+                if (rem_grace < best) best = rem_grace;
+            }
             wait_100ns = (best * 10000000LL) / freq;
             if (wait_100ns < 10000LL) wait_100ns = 10000LL;         /* >= 1 ms */
             if (wait_100ns > 20000000LL) wait_100ns = 20000000LL;   /* <= 2,000 ms */
@@ -1437,6 +1462,10 @@ static VOID NTAPI NanosicKeepaliveThread(PVOID Context) {
         LONGLONG now = (freq > 0LL) ? KeQueryPerformanceCounter(NULL).QuadPart : 0LL;
         LONGLONG bus_dl = __atomic_load_n(&ext->bus_debounce_deadline, __ATOMIC_ACQUIRE);
         if (bus_dl > 0LL && (freq <= 0LL || now >= bus_dl)) {
+            ev |= NANOSIC_EVENT_BUS;
+        }
+        LONGLONG grace_dl = __atomic_load_n(&ext->boot_grace_deadline, __ATOMIC_ACQUIRE);
+        if (grace_dl > 0LL && (freq <= 0LL || now >= grace_dl)) {
             ev |= NANOSIC_EVENT_BUS;
         }
         if (freq <= 0LL || now >= next_wd) {
@@ -1855,7 +1884,7 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
     BOOLEAN pwr_ok = nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
     ws_sleep_ms(10);
     nanosic_apply_input_state(ext);
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.6.4.0: OK BusFDO+DynHidPDO+PNP0C60SlateReadback+KbdPluginIPC+MiAuth+safe_gic240+2s_wd\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.6.5.0: OK BusFDO+DynHidPDO+PNP0C60SlateSelfHeal+BootGrace+KbdPluginIPC+MiAuth+safe_gic240+2s_wd\r\n");
 
     ext->keyboard_attached = pwr_ok;
     ext->pogo_confirmed = FALSE;
@@ -1863,8 +1892,14 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
     __atomic_store_n(&ext->bus_debounce_deadline, 0LL, __ATOMIC_RELEASE);
     {
         LARGE_INTEGER freq = {0};
-        (void)KeQueryPerformanceCounter(&freq);
+        LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
         ext->qpc_freq = freq.QuadPart;
+        LONGLONG grace = 0LL;
+        if (ext->qpc_freq > 0LL) {
+            grace = now.QuadPart + (ext->qpc_freq * NANOSIC_SLATE_BOOT_GRACE_MS) / 1000LL;
+            if (grace <= 0LL) grace = 1LL;
+        }
+        __atomic_store_n(&ext->boot_grace_deadline, grace, __ATOMIC_RELEASE);
     }
     ext->auth_epoch = 1U;
     ext->auth_uid_valid = FALSE;
@@ -1996,6 +2031,7 @@ static VOID NanosicStop(NANOSIC_EXT *ext, BOOLEAN delete_child_pdo) {
     __atomic_store_n(&ext->stopping, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&ext->started, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&ext->bus_debounce_deadline, 0LL, __ATOMIC_RELEASE);
+    __atomic_store_n(&ext->boot_grace_deadline, 0LL, __ATOMIC_RELEASE);
     nanosic_clear_active_slot(ext, 0U);
     if (ext->kbd_req_reg) {
         ExUnregisterCallback(ext->kbd_req_reg);

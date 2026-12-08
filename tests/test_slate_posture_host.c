@@ -172,11 +172,61 @@ static void test_resume_reconciliation_and_invalid_readback(void) {
     printf("[PASS] test_resume_reconciliation_and_invalid_readback\n");
 }
 
+static void test_steady_state_drift_and_stale_reg_self_heal(void) {
+    /* Case A: Early boot read stale reg=1 -> synced=1, then win32k/msgpiowin32 resets reg=0!
+     * Watchdog calls nanosic_slate_decide unconditionally -> detects drift and self-heals in 1 toggle! */
+    NANOSIC_SLATE_STATE st;
+    nanosic_slate_init(&st);
+    MockMsgpio os = { .hw_state = 0, .reg_state = 1, .toggle_count = 0 };
+    st.desired = 1;
+    int act = nanosic_slate_decide(&st, os.reg_state, 1 * FREQ, FREQ);
+    assert(act == NANOSIC_SLATE_ACT_NONE && st.synced == 1);
+
+    /* win32k finishes initializing PNP0C60 to Slate (0) -> reg drops to 0 */
+    os.reg_state = 0;
+    act = nanosic_slate_decide(&st, os.reg_state, 3 * FREQ, FREQ);
+    assert(act == NANOSIC_SLATE_ACT_TOGGLE);
+    os.hw_state ^= 1;
+    os.reg_state = os.hw_state;
+    os.toggle_count++;
+    nanosic_slate_on_toggle_sent(&st, 3 * FREQ, FREQ);
+    assert(os.hw_state == 1 && os.reg_state == 1 && os.toggle_count == 1);
+    act = nanosic_slate_decide(&st, os.reg_state, 5 * FREQ, FREQ);
+    assert(act == NANOSIC_SLATE_ACT_NONE && st.synced == 1 && st.pending == -1);
+
+    /* Case B: Detached cold boot where persisted SYSTEM hive has stale reg=1 while msgpiowin32 hw=0.
+     * Toggle #1 flips hw 0->1 (reg stays 1); after 1500ms timeout, Toggle #2 flips hw 1->0 (converges!). */
+    nanosic_slate_init(&st);
+    os = (MockMsgpio){ .hw_state = 0, .reg_state = 1, .toggle_count = 0 };
+    st.desired = 0;
+    act = nanosic_slate_decide(&st, os.reg_state, 10 * FREQ, FREQ);
+    assert(act == NANOSIC_SLATE_ACT_TOGGLE);
+    os.hw_state ^= 1; /* 0 -> 1 */
+    os.reg_state = os.hw_state; /* still 1 */
+    os.toggle_count++;
+    nanosic_slate_on_toggle_sent(&st, 10 * FREQ, FREQ);
+    /* During 1500ms window, held off */
+    assert(nanosic_slate_decide(&st, os.reg_state, 11 * FREQ, FREQ) == NANOSIC_SLATE_ACT_NONE);
+    /* At +2.0s watchdog tick (> 1.5s deadline), pending expires and toggle #2 converges hw=0, reg=0! */
+    act = nanosic_slate_decide(&st, os.reg_state, 12 * FREQ, FREQ);
+    assert(act == NANOSIC_SLATE_ACT_TOGGLE);
+    os.hw_state ^= 1; /* 1 -> 0 */
+    os.reg_state = os.hw_state; /* 0 */
+    os.toggle_count++;
+    nanosic_slate_on_toggle_sent(&st, 12 * FREQ, FREQ);
+    assert(os.hw_state == 0 && os.reg_state == 0 && os.toggle_count == 2);
+    assert(nanosic_slate_decide(&st, os.reg_state, 14 * FREQ, FREQ) == NANOSIC_SLATE_ACT_NONE);
+    assert(st.synced == 0 && st.pending == -1);
+
+    printf("[PASS] test_steady_state_drift_and_stale_reg_self_heal\n");
+}
+
 int main(void) {
     test_cold_boot_detached_or_folded();
     test_cold_boot_attached_unfolded();
     test_rapid_flip_and_missed_readback_timeout();
     test_resume_reconciliation_and_invalid_readback();
-    printf("ALL 4 NanosicSlatePosture HOST SUITES PASSED!\n");
+    test_steady_state_drift_and_stale_reg_self_heal();
+    printf("ALL 5 NanosicSlatePosture HOST SUITES PASSED!\n");
     return 0;
 }
