@@ -658,7 +658,7 @@ static BOOLEAN fail_stage(int step, int32_t err, uint32_t qres) {
 }
 
 static BOOLEAN ensure_ready(void) {
-    if (g_auth.ready) return TRUE;
+    if (g_auth.ready && g_auth.rpmb_registered) return TRUE;
 
     /* Stage 1: Confirm storufs RPMB is reachable and allocate DMA buffers. */
     g_auth.stage = 1;
@@ -796,6 +796,14 @@ static BOOLEAN ensure_ready(void) {
     return TRUE;
 }
 
+static void release_rpmb_listener_locked(void) {
+    if (g_auth.reg_cbo && g_auth.in_buf.va && g_auth.out_buf.va) {
+        (void)qtee_invoke(g_auth.reg_cbo, QTEE_OP_RELEASE, NULL, 0, NULL, 0, NULL, NULL, 0, NULL, 0, NULL);
+    }
+    g_auth.reg_cbo = 0;
+    g_auth.rpmb_registered = FALSE;
+}
+
 static void reset_qtee_session_locked(void) {
     if (g_auth.in_buf.va && g_auth.out_buf.va) {
         uint32_t objs[4] = { g_auth.app_controller, g_auth.app_loader, g_auth.reg_cbo, g_auth.client_env };
@@ -905,6 +913,9 @@ int qcom_devauth_offline_token(const uint8_t uid[16],
         break;
     }
 
+    /* Release global QTEE RPMB listener (0x2000) immediately after MiAuth so other
+     * QTEE clients (e.g. WinShengFpc Windows Hello enrollment) can share 0x2000 cleanly. */
+    release_rpmb_listener_locked();
     __atomic_store_n(&g_auth.busy, 0, __ATOMIC_RELEASE);
     return rc;
 }
