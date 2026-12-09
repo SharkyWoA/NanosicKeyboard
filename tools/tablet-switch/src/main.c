@@ -240,6 +240,18 @@ static void LoadConfig(void)
     g_tabletTaskbar = ReadTabletTaskbarSetting();
 }
 
+static void SyncDriverSlatePolicy(TS_POSTURE_POLICY policy)
+{
+    HKEY hKey = NULL;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                        L"SYSTEM\\CurrentControlSet\\Services\\NanosicKeyboard\\Parameters",
+                        0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
+        DWORD p = (DWORD)policy;
+        RegSetValueExW(hKey, L"SlatePolicy", 0, REG_DWORD, (const BYTE *)&p, sizeof(p));
+        RegCloseKey(hKey);
+    }
+}
+
 static void SaveConfig(void)
 {
     HKEY hKey = NULL;
@@ -250,6 +262,7 @@ static void SaveConfig(void)
         RegSetValueExW(hKey, L"AutoFixIcons", 0, REG_DWORD, (const BYTE *)&f, sizeof(f));
         RegCloseKey(hKey);
     }
+    SyncDriverSlatePolicy(g_policy);
 }
 
 static UINT GetSystemDpiCompat(void)
@@ -906,13 +919,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 }
 
-static int ParseCliCommand(const WCHAR *cmdLine, BOOL *outSilent, BOOL *outInstallAuto)
+static int ParseCliCommand(const WCHAR *cmdLine, BOOL *outSilent, BOOL *outInstallAuto, BOOL *outNoTray)
 {
     *outSilent = FALSE;
     *outInstallAuto = FALSE;
+    *outNoTray = FALSE;
     if (!cmdLine) return 0;
     if (wcsstr(cmdLine, L"--silent"))            *outSilent = TRUE;
     if (wcsstr(cmdLine, L"--install-autostart")) *outInstallAuto = TRUE;
+    if (wcsstr(cmdLine, L"--no-tray"))           *outNoTray = TRUE;
     if (wcsstr(cmdLine, L"--toggle"))            return CMD_TOGGLE;
     if (wcsstr(cmdLine, L"--desktop"))           return CMD_SET_DESKTOP;
     if (wcsstr(cmdLine, L"--tablet"))            return CMD_SET_TABLET;
@@ -934,8 +949,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nShow
         SetProcessDPIAware();
     }
 
-    BOOL silent = FALSE, installAuto = FALSE;
-    int cliCmd = ParseCliCommand(lpCmdLine, &silent, &installAuto);
+    BOOL silent = FALSE, installAuto = FALSE, noTray = FALSE;
+    int cliCmd = ParseCliCommand(lpCmdLine, &silent, &installAuto, &noTray);
 
     HWND existing = FindWindowW(APP_CLASS_NAME, NULL);
     if (existing) {
@@ -953,9 +968,55 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nShow
     }
 
     if (!IsUserAnAdmin()) {
+        if (noTray && cliCmd == CMD_TOGGLE) {
+            /* Try zero-UAC scheduled task first if registered */
+            STARTUPINFOW si;
+            PROCESS_INFORMATION pi;
+            ZeroMemory(&si, sizeof(si));
+            ZeroMemory(&pi, sizeof(pi));
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            WCHAR cmd[] = L"schtasks.exe /run /tn ShengTabletToggle";
+            if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 3000);
+                DWORD ec = 1;
+                GetExitCodeProcess(pi.hProcess, &ec);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                if (ec == 0) return 0;
+            }
+        }
         WCHAR exePath[MAX_PATH];
         if (GetModuleFileNameW(NULL, exePath, MAX_PATH) > 0) {
             ShellExecuteW(NULL, L"runas", exePath, lpCmdLine ? lpCmdLine : L"", NULL, SW_SHOWNORMAL);
+        }
+        return 0;
+    }
+
+    if (noTray && cliCmd != 0) {
+        ts_guard_init(&g_guard);
+        LoadConfig();
+        if (cliCmd == CMD_TOGGLE) {
+            int cur = ReadConvertibleSlateMode();
+            g_policy = (cur == 1) ? TS_POLICY_TABLET : TS_POLICY_DESKTOP;
+            SaveConfig();
+            SetSystemSlateMode(cur == 1 ? 0 : 1, TRUE);
+        } else if (cliCmd == CMD_SET_DESKTOP) {
+            g_policy = TS_POLICY_DESKTOP;
+            SaveConfig();
+            SetSystemSlateMode(1, TRUE);
+        } else if (cliCmd == CMD_SET_TABLET) {
+            g_policy = TS_POLICY_TABLET;
+            SaveConfig();
+            SetSystemSlateMode(0, TRUE);
+        } else if (cliCmd == CMD_SET_AUTO) {
+            g_policy = TS_POLICY_AUTO;
+            SaveConfig();
+        }
+        Sleep(250);
+        if (g_autoFixIcons && ReadConvertibleSlateMode() == 1) {
+            FixDesktopIconSpacing(FALSE);
         }
         return 0;
     }
@@ -972,6 +1033,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nShow
 
     ts_guard_init(&g_guard);
     LoadConfig();
+    SyncDriverSlatePolicy(g_policy);
 
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
