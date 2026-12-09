@@ -12,6 +12,9 @@ Nanosic WN8030 POGO magnetic keyboard, precision touchpad, and backlight KMDF/HI
   - GSIV 240 ISR stray-IRQ defense and wedged `1/1/0` GIC-600 self-heal on `DISP_OFF` (25 ms confirm window)
 - **Qualcomm TEE Device Authentication** (`src/QcomDevAuth.c`, `src/QcomTeeWire.h`):
   - Automatic POGO keyboard authentication with stale-session retry
+- **Companion Tablet Mode Switcher & Icon Bug Fixer** (`tools/tablet-switch/`):
+  - Standalone ARM64 Win32 tray/shortcut utility (`ShengTabletSwitch.exe`) to freely toggle Desktop/Tablet/Auto posture via `PNP0C60` and auto-fix Windows 11's stretched desktop icon spacing bug (`-1800` → `-1128`)
+  - `Install-TabletSwitch.ps1` places the one-click shortcut directly on the user's Desktop (or Public Desktop with `-AllUsers`) with zero-UAC logon autostart
 
 Part of [`SharkyWoA/SharkyWoA-sheng`](https://github.com/SharkyWoA/SharkyWoA-sheng).
 
