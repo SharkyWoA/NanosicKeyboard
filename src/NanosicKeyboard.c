@@ -495,12 +495,45 @@ static int8_t nanosic_read_slate_mode(void) {
     return (int8_t)info.data;
 }
 
+static int8_t nanosic_read_slate_policy(void) {
+    static const WCHAR key_path[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\NanosicKeyboard\\Parameters";
+    static const WCHAR value_name[] = L"SlatePolicy";
+    UNICODE_STRING key, value;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h = NULL;
+    RtlInitUnicodeString(&key, key_path);
+    InitializeObjectAttributes(&oa, &key, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&h, SLATE_KEY_QUERY_VALUE, &oa)))
+        return 0;
+
+    struct { ULONG title_index, type, data_length, data; } info = {0};
+    ULONG returned = 0;
+    RtlInitUnicodeString(&value, value_name);
+    NTSTATUS st = ZwQueryValueKey(h, &value, SLATE_KEY_VALUE_PARTIAL_INFORMATION,
+                                  &info, sizeof(info), &returned);
+    ZwClose(h);
+    if (!NT_SUCCESS(st) || returned < sizeof(info) || info.type != SLATE_REG_DWORD ||
+        info.data_length != sizeof(info.data) || info.data > 2U)
+        return 0;
+    return (int8_t)info.data; /* 0=Auto(hardware), 1=Lock Desktop(1), 2=Lock Tablet(0) */
+}
+
 /* PNP0C60 (msgpiowin32.sys) toggles on any 1-byte write. Always read Windows's live
  * ConvertibleSlateMode first (cheap registry query, zero file/PnP handles when already
  * in sync) and only open the PNP0C60 interface + send a single toggle when states differ. */
 static VOID nanosic_sync_slate_mode(NANOSIC_EXT *ext) {
     if (!ext || !ext->slate_pdo || !__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE))
         return;
+    int8_t pol = nanosic_read_slate_policy();
+    if (pol == 1) {
+        ext->slate.desired = 1;
+    } else if (pol == 2) {
+        ext->slate.desired = 0;
+    } else if (ext->slate.desired >= 0) {
+        BOOLEAN hw_want = ext->pogo_confirmed &&
+                          (__atomic_load_n(&ext->tablet_mode, __ATOMIC_ACQUIRE) == 0);
+        ext->slate.desired = hw_want ? 1 : 0;
+    }
     if (ext->slate.desired < 0)
         return;
 
