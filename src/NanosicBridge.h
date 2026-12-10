@@ -18,7 +18,10 @@
  *   - Thin HIDClass minidriver exposing Keyboard (0x05), Consumer (0x06),
  *     Precision Touchpad (0x19), Mouse (0x1A), and PTP/Backlight Features.
  */
+#include <stddef.h>
+#ifndef NANOSIC_BRIDGE_HOST_TEST
 #include "win_hid_irq.h"
+#endif
 
 /* Extra WDM Bus / PnP constants & declarations (matching ARM64 wdm.h ABI) */
 #define FILE_DEVICE_BUS_EXTENDER         0x0000002AU
@@ -137,7 +140,8 @@ DLLIMPORT NTSTATUS NTAPI KeWaitForMultipleObjects(
 /* CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x800, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0) */
 #define IOCTL_NANOSIC_BIND_CHILD         0x00222000U
 #define NANOSIC_BRIDGE_MAGIC             0x4E534252U /* 'NSBR' */
-#define NANOSIC_BRIDGE_VERSION           1U
+#define NANOSIC_BRIDGE_VERSION_V1        1U
+#define NANOSIC_BRIDGE_VERSION           2U
 
 #define NANOSIC_VENDOR_ID                0x15D9U
 #define NANOSIC_PRODUCT_ID               0x00A3U
@@ -150,6 +154,7 @@ DLLIMPORT NTSTATUS NTAPI KeWaitForMultipleObjects(
 #define REPORT_ID_PTP_SELECTIVE          0x1CU
 #define REPORT_ID_PTP_THQA               0x1DU
 #define REPORT_ID_PTP_MODE               0x1EU
+#define REPORT_ID_BACKLIGHT              0x1FU
 #define PTP_INPUT_MODE_MOUSE             0x00U
 #define PTP_INPUT_MODE_PTP               0x03U
 
@@ -166,4 +171,7 @@ typedef struct _NANOSIC_HID_BRIDGE {
     NTSTATUS (*set_selective)(PVOID ctx, uint8_t flags);
     uint8_t  (*get_selective)(PVOID ctx);
     NTSTATUS (*set_backlight)(PVOID ctx, uint8_t level);
+    NTSTATUS (*get_backlight)(PVOID ctx, uint8_t *level);
 } NANOSIC_HID_BRIDGE, *PNANOSIC_HID_BRIDGE;
+
+#define NANOSIC_BRIDGE_V1_SIZE           offsetof(NANOSIC_HID_BRIDGE, get_backlight)

@@ -187,6 +187,17 @@ static const uint8_t g_NanosicReportDesc[] = {
     0x05, 0x0C, 0x0A, 0x38, 0x02, /* AC Pan (Horizontal Wheel) */
     0x81, 0x06,        /*     Input (Data,Var,Rel) */
     0xC0,
+    0xC0,
+
+    /* ---- Collection 6: Keyboard Backlight (Vendor 0xFF56/0x01, Report ID 0x1F) ---- */
+    0x06, 0x56, 0xFF,  /* Usage Page (Vendor Defined 0xFF56) */
+    0x09, 0x01,        /* Usage (Keyboard Backlight Control) */
+    0xA1, 0x01,        /* Collection (Application) */
+    0x85, REPORT_ID_BACKLIGHT,
+    0x09, 0x02,        /*   Usage (Backlight Brightness Percentage 0..100) */
+    0x15, 0x00, 0x25, 0x64,
+    0x75, 0x08, 0x95, 0x01,
+    0xB1, 0x02,        /*   Feature (Data,Var,Abs) */
     0xC0
 };
 
@@ -226,11 +237,15 @@ static NTSTATUS NanosicHidBindParent(PDEVICE_OBJECT NextDev, NANOSIC_HID_BRIDGE 
     }
     if (!NT_SUCCESS(st))
         return st;
-    if (iosb.Information < sizeof(*out) ||
+    if (iosb.Information < NANOSIC_BRIDGE_V1_SIZE ||
         out->magic != NANOSIC_BRIDGE_MAGIC ||
-        out->version != NANOSIC_BRIDGE_VERSION ||
         !out->parent_ctx || !out->attach_slot || !out->detach_slot)
         return STATUS_INVALID_DEVICE_REQUEST;
+    if (out->version == NANOSIC_BRIDGE_VERSION_V1) {
+        out->get_backlight = NULL;
+    } else if (out->version != NANOSIC_BRIDGE_VERSION || iosb.Information < sizeof(*out)) {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -286,6 +301,13 @@ static NTSTATUS NanosicHidInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
         } else if (packet->reportId == REPORT_ID_PTP_SELECTIVE && ext->bridge.set_selective) {
             st = ext->bridge.set_selective(ext->bridge.parent_ctx, (uint8_t)(packet->reportBuffer[1] & 0x03U));
             if (NT_SUCCESS(st)) info = 2;
+        } else if (packet->reportId == REPORT_ID_BACKLIGHT) {
+            if (packet->reportBuffer[1] > WN8030_BACKLIGHT_MAX) {
+                st = STATUS_INVALID_PARAMETER;
+            } else if (ext->bridge.set_backlight) {
+                st = ext->bridge.set_backlight(ext->bridge.parent_ctx, packet->reportBuffer[1]);
+                if (NT_SUCCESS(st)) info = 2;
+            }
         } else if (packet->reportId == REPORT_ID_TOUCHPAD && ext->bridge.set_backlight) {
             st = ext->bridge.set_backlight(ext->bridge.parent_ctx, packet->reportBuffer[1]);
             if (NT_SUCCESS(st)) info = 2;
@@ -294,6 +316,20 @@ static NTSTATUS NanosicHidInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
         HID_XFER_PACKET *packet = (HID_XFER_PACKET *)Irp->UserBuffer;
         if (!packet->reportBuffer) {
             st = STATUS_BUFFER_TOO_SMALL;
+        } else if (packet->reportId == REPORT_ID_BACKLIGHT) {
+            if (packet->reportBufferLen < 2U) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            } else if (!ext->bound || !ext->bridge.get_backlight) {
+                st = STATUS_DEVICE_NOT_READY;
+            } else {
+                uint8_t lvl = 0U;
+                st = ext->bridge.get_backlight(ext->bridge.parent_ctx, &lvl);
+                if (NT_SUCCESS(st)) {
+                    packet->reportBuffer[0] = REPORT_ID_BACKLIGHT;
+                    packet->reportBuffer[1] = lvl;
+                    info = 2;
+                }
+            }
         } else if ((packet->reportId == REPORT_ID_PTP_CAPS || packet->reportId == REPORT_ID_TOUCHPAD) &&
                    packet->reportBufferLen >= 2U) {
             packet->reportBuffer[0] = packet->reportId;

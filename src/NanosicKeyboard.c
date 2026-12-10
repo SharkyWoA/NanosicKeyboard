@@ -1661,10 +1661,21 @@ static NTSTATUS nanosic_bridge_set_backlight(PVOID ctx, uint8_t level) {
     if (!ext || !__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE) ||
         !ExAcquireRundownProtection(&ext->work_rundown))
         return STATUS_DEVICE_NOT_READY;
+    if (level > WN8030_BACKLIGHT_MAX) level = WN8030_BACKLIGHT_MAX;
     __atomic_store_n(&ext->backlight_level, level, __ATOMIC_RELAXED);
     __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_BACKLIGHT, __ATOMIC_RELEASE);
     KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
     ExReleaseRundownProtection(&ext->work_rundown);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nanosic_bridge_get_backlight(PVOID ctx, uint8_t *level) {
+    NANOSIC_EXT *ext = (NANOSIC_EXT *)ctx;
+    if (!level) return STATUS_INVALID_PARAMETER;
+    if (!ext || !__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE))
+        return STATUS_DEVICE_NOT_READY;
+    uint8_t cur = __atomic_load_n(&ext->backlight_level, __ATOMIC_RELAXED);
+    *level = cur > WN8030_BACKLIGHT_MAX ? WN8030_BACKLIGHT_MAX : cur;
     return STATUS_SUCCESS;
 }
 
@@ -1684,15 +1695,16 @@ static NTSTATUS NanosicInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
 
     if (code == IOCTL_NANOSIC_BIND_CHILD && pext->pdo_kind == NANOSIC_PDO_KIND_HID) {
         PVOID buf = Irp->AssociatedIrp.SystemBuffer ? Irp->AssociatedIrp.SystemBuffer : Irp->UserBuffer;
-        if (!buf || out_len < sizeof(NANOSIC_HID_BRIDGE)) {
+        if (!buf || out_len < NANOSIC_BRIDGE_V1_SIZE) {
             st = STATUS_BUFFER_TOO_SMALL;
         } else if (!pext->present || !pext->parent ||
                    !__atomic_load_n(&pext->parent->started, __ATOMIC_ACQUIRE)) {
             st = STATUS_DEVICE_NOT_READY;
         } else {
             NANOSIC_HID_BRIDGE *b = (NANOSIC_HID_BRIDGE *)buf;
+            BOOLEAN has_v2 = (out_len >= sizeof(*b));
             b->magic = NANOSIC_BRIDGE_MAGIC;
-            b->version = NANOSIC_BRIDGE_VERSION;
+            b->version = has_v2 ? NANOSIC_BRIDGE_VERSION : NANOSIC_BRIDGE_VERSION_V1;
             b->parent_ctx = pext->parent;
             b->pdo_gen = pext->pdo_gen;
             b->attach_slot = nanosic_bridge_attach_slot;
@@ -1703,8 +1715,9 @@ static NTSTATUS NanosicInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
             b->set_selective = nanosic_bridge_set_selective;
             b->get_selective = nanosic_bridge_get_selective;
             b->set_backlight = nanosic_bridge_set_backlight;
+            if (has_v2) b->get_backlight = nanosic_bridge_get_backlight;
             st = STATUS_SUCCESS;
-            info = sizeof(NANOSIC_HID_BRIDGE);
+            info = has_v2 ? sizeof(*b) : NANOSIC_BRIDGE_V1_SIZE;
         }
     }
 
