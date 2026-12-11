@@ -1462,32 +1462,38 @@ static VOID NTAPI NanosicKeepaliveThread(PVOID Context) {
     ULONG tick = 0U;
 
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
-        LONGLONG wait_100ns = 20000000LL; /* 2,000 ms default watchdog tick */
-        if (freq > 0LL) {
-            LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
-            LONGLONG rem_wd = next_wd - now;
-            if (rem_wd < 0LL) rem_wd = 0LL;
-            LONGLONG best = rem_wd;
-            LONGLONG bus_dl = __atomic_load_n(&ext->bus_debounce_deadline, __ATOMIC_ACQUIRE);
-            if (bus_dl > 0LL) {
-                LONGLONG rem_bus = bus_dl - now;
-                if (rem_bus < 0LL) rem_bus = 0LL;
-                if (rem_bus < best) best = rem_bus;
-            }
-            LONGLONG grace_dl = __atomic_load_n(&ext->boot_grace_deadline, __ATOMIC_ACQUIRE);
-            if (grace_dl > 0LL) {
-                LONGLONG rem_grace = grace_dl - now;
-                if (rem_grace < 0LL) rem_grace = 0LL;
-                if (rem_grace < best) best = rem_grace;
-            }
-            wait_100ns = (best * 10000000LL) / freq;
-            if (wait_100ns < 10000LL) wait_100ns = 10000LL;         /* >= 1 ms */
-            if (wait_100ns > 20000000LL) wait_100ns = 20000000LL;   /* <= 2,000 ms */
-        }
-
+        BOOLEAN in_s0ix = (__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) != 0);
+        LONGLONG bus_dl_pre = __atomic_load_n(&ext->bus_debounce_deadline, __ATOMIC_ACQUIRE);
+        LONGLONG grace_dl_pre = __atomic_load_n(&ext->boot_grace_deadline, __ATOMIC_ACQUIRE);
         LARGE_INTEGER timeout;
-        timeout.QuadPart = -wait_100ns;
-        NTSTATUS wt = KeWaitForMultipleObjects(2U, objs, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
+        LARGE_INTEGER *p_timeout = &timeout;
+        if (in_s0ix && bus_dl_pre <= 0LL && grace_dl_pre <= 0LL) {
+            /* True 0 Hz idle during S0ix Modern Standby until LPE exit or hotplug wakes bus_ev */
+            p_timeout = NULL;
+        } else {
+            LONGLONG wait_100ns = 20000000LL; /* 2,000 ms default watchdog tick */
+            if (freq > 0LL) {
+                LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
+                LONGLONG rem_wd = next_wd - now;
+                if (rem_wd < 0LL) rem_wd = 0LL;
+                LONGLONG best = rem_wd;
+                if (bus_dl_pre > 0LL) {
+                    LONGLONG rem_bus = bus_dl_pre - now;
+                    if (rem_bus < 0LL) rem_bus = 0LL;
+                    if (rem_bus < best) best = rem_bus;
+                }
+                if (grace_dl_pre > 0LL) {
+                    LONGLONG rem_grace = grace_dl_pre - now;
+                    if (rem_grace < 0LL) rem_grace = 0LL;
+                    if (rem_grace < best) best = rem_grace;
+                }
+                wait_100ns = (best * 10000000LL) / freq;
+                if (wait_100ns < 10000LL) wait_100ns = 10000LL;         /* >= 1 ms */
+                if (wait_100ns > 20000000LL) wait_100ns = 20000000LL;   /* <= 2,000 ms */
+            }
+            timeout.QuadPart = -wait_100ns;
+        }
+        NTSTATUS wt = KeWaitForMultipleObjects(2U, objs, WaitAny, Executive, KernelMode, FALSE, p_timeout, NULL);
         if (wt == STATUS_SUCCESS || __atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) != 0)
             break;
 
@@ -1529,11 +1535,13 @@ static NTSTATUS NanosicLowPowerEpochCb(const void *SettingGuid, PVOID Value, ULO
     ULONG entering = *(const ULONG *)Value;
     if (entering) {
         __atomic_store_n(&ext->in_s0ix, 1, __ATOMIC_RELEASE);
+        KeSetEvent(&ext->bus_ev, IO_NO_INCREMENT, FALSE);
 #if NANOSIC_VERBOSE_LOG
         ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "LPE: enter_s0ix\r\n");
 #endif
     } else {
         __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
+        KeSetEvent(&ext->bus_ev, IO_NO_INCREMENT, FALSE);
 #if NANOSIC_VERBOSE_LOG
         ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "LPE: exit_s0ix\r\n");
 #endif
