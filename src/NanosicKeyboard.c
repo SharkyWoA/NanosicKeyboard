@@ -53,10 +53,10 @@
 #define NANOSIC_EVENT_BUS       0x200U
 #define NANOSIC_DETACH_DEBOUNCE_MS 300LL
 
-/* GUID_LOW_POWER_EPOCH = {81cd32e0-7833-44f3-8737-7081f38d1f70} */
-static const uint8_t kGuidLowPowerEpoch[16] = {
-    0xE0, 0x32, 0xCD, 0x81, 0x33, 0x78, 0xF3, 0x44,
-    0x87, 0x37, 0x70, 0x81, 0xF3, 0x8D, 0x1F, 0x70
+/* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} (0=all displays off / Modern Standby, 1=on, 2=dim) */
+static const uint8_t kGuidConsoleDisplayState[16] = {
+    0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47,
+    0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47
 };
 
 /* GUID_BUS_TYPE_NANOSIC = {9d6d66a6-0b0c-4563-9077-a0e9a7955ae4} */
@@ -1527,23 +1527,25 @@ static VOID NTAPI NanosicKeepaliveThread(PVOID Context) {
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-static NTSTATUS NanosicLowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+static NTSTATUS NanosicDisplayStateCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
     (void)SettingGuid;
     NANOSIC_EXT *ext = (NANOSIC_EXT *)Context;
     if (!ext || !Value || ValueLength < sizeof(ULONG))
         return STATUS_SUCCESS;
-    ULONG entering = *(const ULONG *)Value;
+    /* GUID_CONSOLE_DISPLAY_STATE: 0 = Off (all monitors off / Modern Standby), 1 = On, 2 = Dimmed */
+    LONG entering = (*(const ULONG *)Value == 0U) ? 1L : 0L;
+    LONG prev = __atomic_exchange_n(&ext->in_s0ix, entering, __ATOMIC_ACQ_REL);
+    if (prev == entering)
+        return STATUS_SUCCESS;
     if (entering) {
-        __atomic_store_n(&ext->in_s0ix, 1, __ATOMIC_RELEASE);
         KeSetEvent(&ext->bus_ev, IO_NO_INCREMENT, FALSE);
 #if NANOSIC_VERBOSE_LOG
-        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "LPE: enter_s0ix\r\n");
+        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "DISP: enter_standby\r\n");
 #endif
     } else {
-        __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
         KeSetEvent(&ext->bus_ev, IO_NO_INCREMENT, FALSE);
 #if NANOSIC_VERBOSE_LOG
-        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "LPE: exit_s0ix\r\n");
+        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "DISP: exit_standby\r\n");
 #endif
         if (__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE) && ext->tlmm_va && ext->irq_obj) {
             (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
@@ -2027,12 +2029,12 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
         __atomic_store_n(&ext->in_d3, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&ext->started, 1, __ATOMIC_RELEASE);
-        (void)PoRegisterPowerSettingCallback(Dev, kGuidLowPowerEpoch, NanosicLowPowerEpochCb, ext, &ext->lpe_reg);
-        sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_KBD_IRQ, 1, TRUE);
         KeInitializeEvent(&ext->stop_ev, NotificationEvent, FALSE);
         KeInitializeEvent(&ext->bus_ev, SynchronizationEvent, FALSE);
         KeInitializeEvent(&ext->auth_wake_ev, SynchronizationEvent, FALSE);
+        __atomic_store_n(&ext->started, 1, __ATOMIC_RELEASE);
+        (void)PoRegisterPowerSettingCallback(Dev, kGuidConsoleDisplayState, NanosicDisplayStateCb, ext, &ext->lpe_reg);
+        sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_KBD_IRQ, 1, TRUE);
         HANDLE th = NULL;
         if (NT_SUCCESS(PsCreateSystemThread(&th, 0x001FFFFFUL, NULL, NULL, NULL, NanosicKeepaliveThread, ext)) && th) {
             (void)ObReferenceObjectByHandle(th, 0x001FFFFFUL, NULL, KernelMode, &ext->keepalive_thread, NULL);
